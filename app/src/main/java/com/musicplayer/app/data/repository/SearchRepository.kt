@@ -46,10 +46,17 @@ class SearchRepository @Inject constructor(
         
         Log.d(TAG, "Searching for: $query")
         
+        // Append 'lyrics' to query to steer towards studio/lyric versions
+        val refinedQuery = if (!query.lowercase().contains("lyrics") && !query.lowercase().contains("audio")) {
+            "$query lyrics"
+        } else {
+            query
+        }
+        
         // Step 1: Try Fast InnerTube Search
         val ytMusicResults = try {
             withTimeoutOrNull(4000) {
-                searchInnerTube(query)
+                searchInnerTube(refinedQuery)
             }
         } catch (e: Exception) {
             Log.e(TAG, "InnerTube search failed", e)
@@ -291,6 +298,14 @@ class SearchRepository @Inject constructor(
                 return false
             }
         }
+
+        // 2. Strictly filter out Official Music Videos and Live Performances to ensure lyric sync
+        val mvBlacklist = listOf("official video", "music video", "official music video", "mv", "live performance", "concert", "live at")
+        if (mvBlacklist.any { combined.contains(it) } && !queryLower.contains("video") && !queryLower.contains("live")) {
+            // If the user didn't specifically ask for a video or live version, filter them out
+            Log.d(TAG, "Filtering out MV/Live for sync stability: ${song.title}")
+            return false
+        }
         
         return true
     }
@@ -298,8 +313,8 @@ class SearchRepository @Inject constructor(
     private suspend fun enrichMetadata(songs: List<Song>, query: String = ""): List<Song> = coroutineScope {
         songs.filter { isSongValid(it, query) }.map { song ->
             async {
-                // Slightly more relaxed timeout for search result enrichment (1200ms)
-                withTimeoutOrNull(1200) {
+                // Increased timeout for search result enrichment (3000ms) to ensure high-res covers are fetched
+                withTimeoutOrNull(3000) {
                     val (realArtist, realTitle) = extractArtistAndTitle(song.artist, song.title)
                     val albumCover = metadataRepository.getAlbumCover(realArtist, realTitle)
                     if (!albumCover.isNullOrBlank()) {
@@ -328,17 +343,23 @@ class SearchRepository @Inject constructor(
                 val part2Lower = part2.lowercase()
 
                 // Check if either part matches the uploader/artist name
+                // CRITICAL: Ignore known lyric/promo channels as "Artists"
+                val promoChannels = listOf("7clouds", "proximity", "taz network", "cassiopeia", "syrebralvibes", "bangersonly", "theivoryit", "royal music")
+                val isPromoChannel = promoChannels.any { artistLower.contains(it) }
+
                 val p1MatchesArtist = part1Lower.contains(artistLower) || artistLower.contains(part1Lower)
                 val p2MatchesArtist = part2Lower.contains(artistLower) || artistLower.contains(part2Lower)
 
-                if (p1MatchesArtist && !p2MatchesArtist) {
-                    return Pair(part1, cleanMetadata(part2))
-                } else if (p2MatchesArtist && !p1MatchesArtist) {
-                    return Pair(part2, cleanMetadata(part1))
+                if (!isPromoChannel) {
+                    if (p1MatchesArtist && !p2MatchesArtist) {
+                        return Pair(part1, cleanMetadata(part2))
+                    } else if (p2MatchesArtist && !p1MatchesArtist) {
+                        return Pair(part2, cleanMetadata(part1))
+                    }
                 }
 
                 // Title keywords heuristic
-                val titleKeywords = listOf("song", "lyrics", "video", "official", "audio", "full", "hd", "4k", "lyrical")
+                val titleKeywords = listOf("song", "lyrics", "video", "official", "audio", "full", "hd", "4k", "lyrical", "movie", "film", "1080p", "visualizer")
                 val p1HasTitleKeywords = titleKeywords.any { part1Lower.contains(it) }
                 val p2HasTitleKeywords = titleKeywords.any { part2Lower.contains(it) }
 
@@ -346,6 +367,11 @@ class SearchRepository @Inject constructor(
                     return Pair(part1, cleanMetadata(part2))
                 } else if (p1HasTitleKeywords && !p2HasTitleKeywords) {
                     return Pair(part2, cleanMetadata(part1))
+                }
+
+                // If it's a promo channel, Part 1 is almost certainly the artist and Part 2 is the title
+                if (isPromoChannel) {
+                    return Pair(part1, cleanMetadata(part2))
                 }
 
                 // Default split logic

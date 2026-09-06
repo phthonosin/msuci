@@ -102,12 +102,19 @@ class HomeViewModel @Inject constructor(
 
     private fun extractArtistAndTitle(artist: String, title: String): Pair<String, String> {
         val separators = listOf(" - ", " – ", " — ", " | ", ": ", " ~ ")
+        val artistLower = artist.lowercase()
+        val promoChannels = listOf("7clouds", "proximity", "taz network", "cassiopeia", "syrebralvibes", "bangersonly", "theivoryit", "royal music")
+        val isPromoChannel = promoChannels.any { artistLower.contains(it) }
+
         for (sep in separators) {
             if (title.contains(sep)) {
                 val parts = title.split(sep, limit = 2)
                 val extractedArtist = parts[0].trim()
                 val extractedTitle = cleanMetadata(parts[1].trim())
+                
                 if (extractedArtist.isNotEmpty() && !extractedArtist.contains(Regex("(?i)official|video|music|vevo|channel"))) {
+                    // If it's a promo channel, we prefer the extracted artist over the uploader
+                    if (isPromoChannel) return Pair(extractedArtist, extractedTitle)
                     return Pair(extractedArtist, extractedTitle)
                 }
             }

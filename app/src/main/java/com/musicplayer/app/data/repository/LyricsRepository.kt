@@ -4,16 +4,17 @@ import android.util.Log
 import com.musicplayer.app.BuildConfig
 import com.musicplayer.app.data.remote.api.GeniusApi
 import com.musicplayer.app.data.remote.api.LrcLibApi
+import com.musicplayer.app.data.remote.model.LrcLibResponse
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.json.JSONObject
 import org.jsoup.Jsoup
+import java.net.URLEncoder
 import javax.inject.Inject
 import javax.inject.Singleton
-import java.io.IOException
-import java.net.SocketException
 
 @Singleton
 class LyricsRepository @Inject constructor(
@@ -21,12 +22,11 @@ class LyricsRepository @Inject constructor(
     private val lrcLibApi: LrcLibApi,
     private val okHttpClient: OkHttpClient
 ) {
-    private val geniusToken = "Bearer ${BuildConfig.GENIUS_ACCESS_TOKEN}"
+    private val geniusToken = if (BuildConfig.GENIUS_ACCESS_TOKEN.isNotBlank()) "Bearer ${BuildConfig.GENIUS_ACCESS_TOKEN}" else ""
     private val userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 
     companion object {
-        private val NOISE_REGEX = Regex("(?i)\\[.*?\\]|\\(.*?\\)|official|video|audio|music|lyric|hd|4k|ft|feat|prod|remix|high quality|full version")
-        private val ARTIST_CLEAN_REGEX = Regex("(?i)- Topic|VEVO")
+        private val ARTIST_CLEAN_REGEX = Regex("(?i)- Topic|VEVO|\\b(official|music|video|records|label|interactive|entertainment|channel)\\b")
         private val LYRICS_HEADER_REGEX = Regex("(?s)^.*?\\d+\\s+Contributors.*?Lyrics", RegexOption.IGNORE_CASE)
         private val EMBED_CLEAN_REGEX = Regex("\\d*Embed$")
         private val SECTION_HEADER_REGEX = Regex("\\[(Verse|Chorus|Bridge|Outro|Intro|Pre-Chorus).*?\\]")
@@ -34,242 +34,291 @@ class LyricsRepository @Inject constructor(
         private val WHITESPACE_REGEX = Regex("\\n{3,}")
     }
 
+    private fun cleanTitle(title: String): String {
+        var t = title
+        // Remove brackets/parentheses with metadata keywords
+        t = t.replace(Regex("(?i)\\[.*?(official|video|audio|lyric|lyrics|4k|hd|visualizer|full song|mv|remix|prod).*?\\]"), "")
+        t = t.replace(Regex("(?i)\\(.*?(official|video|audio|lyric|lyrics|4k|hd|visualizer|full song|mv|remix|prod).*?\\)"), "")
+        // Remove trailing metadata phrases
+        t = t.replace(Regex("(?i)\\b(official video|official audio|lyric video|lyrical video|full video|full song|official music video|visualizer)\\b"), "")
+        t = t.replace(Regex("\\s+"), " ").trim()
+        return if (t.isBlank()) title.trim() else t
+    }
+
+    private fun cleanArtist(artist: String): String {
+        var a = artist.replace(ARTIST_CLEAN_REGEX, "")
+        a = a.replace(Regex("\\s+"), " ").trim()
+        return if (a.isBlank()) artist.trim() else a
+    }
+
     suspend fun getLyrics(
         songTitle: String,
         artist: String,
         duration: Int? = null,
-        @Suppress("UNUSED_PARAMETER") originalTitle: String? = null,
-        @Suppress("UNUSED_PARAMETER") originalArtist: String? = null
+        originalTitle: String? = null,
+        originalArtist: String? = null
     ): String = withContext(Dispatchers.IO) {
-        val cleanTitle = songTitle.replace(NOISE_REGEX, "").trim()
-        val cleanArtist = artist.replace(ARTIST_CLEAN_REGEX, "").trim()
+        val cleanedTitle = cleanTitle(songTitle)
+        val cleanedArtist = cleanArtist(artist)
+        val rawTitle = originalTitle ?: songTitle
+        val rawArtist = originalArtist ?: artist
+        
+        Log.d("LyricsRepository", "Fetching lyrics for Title: '$cleanedTitle' (Raw: '$rawTitle'), Artist: '$cleanedArtist' (Raw: '$rawArtist'), Duration: $duration")
 
-        // 1. Try LRCLIB first
+        // 1. Try LRCLIB (Synced LRC & Plain lyrics)
         try {
-            // Updated Regex: Removed the '.*' at the end which was truncating everything after "Video" or "Song"
-            // This is critical for Tamil/Indian songs where the movie name follows "Video Song"
-            val noiseRegex = Regex("(?i)\\b(official|video|audio|lyric|lyrics|hd|4k|ft|feat|prod|remix|full|ver|version|mv|song|visualizer)\\b")
-            
-            val cleanTitleForLrc = cleanTitle
-                .replace(Regex("(?i)\\[.*?\\]|\\(.*?\\)"), "") // remove bracketed content
-                .replace(noiseRegex, "")
-                .replace(Regex("\\s+"), " ")
-                .trim()
-            
-            val cleanArtistForLrc = cleanArtist
-                .replace(Regex("(?i)\\s*-\\s*Topic$"), "")
-                .replace(Regex("(?i)\\b(official|music|video|records|label|vevo|interactive|entertainment)\\b"), "")
-                .trim()
-
-            // Check if the artist is likely a music label (very common for Tamil songs)
-            val labels = listOf("sony", "t-series", "zee", "aditya", "lahari", "tips", "venus", "think", "u1", "mass", "saregama", "ayngaran", "eros")
-            val isLabel = labels.any { cleanArtistForLrc.lowercase().contains(it) }
-
-            // Heuristic for non-English songs: Check if title contains non-Latin characters (like Tamil, Hindi, etc.)
-            // Or if it's a known label, it's highly likely an Indian/Non-English track
-            val hasNonLatin = cleanTitleForLrc.any { it.code > 127 }
-            
-            var processedTitleForLrc = cleanTitleForLrc
-            if (hasNonLatin || isLabel) {
-                // For non-English songs, strip common English descriptive words that confuse search
-                // This leaves the core song name (often in native script or transliterated) and movie name
-                val englishWordStripRegex = Regex("(?i)\\b(video|song|full|lyrics|lyrical|audio|movie|film|theme|bgm|track|official)\\b")
-                processedTitleForLrc = processedTitleForLrc.replace(englishWordStripRegex, "").replace(Regex("\\s+"), " ").trim()
-                Log.d("LyricsRepository", "Non-English/Label song detected. Simplified title: $processedTitleForLrc")
-            }
-
-            Log.d("LyricsRepository", "Attempting LRCLIB for: $processedTitleForLrc (Artist: $cleanArtistForLrc, isLabel: $isLabel)")
-            
-            // 1. Try precise GET first
-            var lrcResponse = try { lrcLibApi.getLyrics(cleanArtistForLrc, processedTitleForLrc) } catch (e: Exception) {
-                if (e is CancellationException) throw e
-                null
-            }
-            
-            // 2. If precise GET fails or has no synced lyrics, try SEARCH as a fallback
-            if (lrcResponse?.syncedLyrics.isNullOrBlank()) {
-                Log.d("LyricsRepository", "Precise LRCLIB failed or not synced, trying search...")
-                
-                // Tiered Search Strategy:
-                // 1. First search with just the primary song name (first part before any separator like | or -)
-                val primaryTitle = processedTitleForLrc.split(Regex("[|\\-]")).first().trim()
-                
-                val searchTiers = mutableListOf<String>()
-                searchTiers.add(primaryTitle) // Tier 1: Just the song name (best for synced lyrics)
-                if (isLabel) {
-                    searchTiers.add(processedTitleForLrc) // Tier 2: Song + Movie
-                } else {
-                    searchTiers.add("$primaryTitle $cleanArtistForLrc") // Tier 2: Song + Artist
-                    searchTiers.add("$processedTitleForLrc $cleanArtistForLrc") // Tier 3: Full messy info
-                }
-
-                for (query in searchTiers) {
-                    Log.d("LyricsRepository", "Trying LRCLIB search tier: $query")
-                    val searchResults = try { lrcLibApi.search(query) } catch (e: Exception) {
-                        if (e is CancellationException) throw e
-                        emptyList()
-                    }
-                    
-                    if (searchResults.isNotEmpty()) {
-                        val bestMatch = searchResults
-                            .filter { !it.syncedLyrics.isNullOrBlank() }
-                            .maxByOrNull { candidate ->
-                                val titleMatch = if (candidate.trackName?.contains(primaryTitle, ignoreCase = true) == true) 2 else 0
-                                val artistMatch = if (candidate.artistName?.contains(cleanArtistForLrc, ignoreCase = true) == true) 1 else 0
-                                val durationMatch = if (duration != null && candidate.duration != null && Math.abs(candidate.duration - duration.toDouble()) < 5) 5 else 0
-                                titleMatch + artistMatch + durationMatch
-                            }
-                        
-                        if (bestMatch != null) {
-                            lrcResponse = bestMatch
-                            break // Found synced lyrics!
-                        } else if (lrcResponse == null) {
-                            lrcResponse = searchResults.firstOrNull() // Keep as fallback if nothing better found
-                        }
-                    }
-                }
-            }
-
-            if (lrcResponse != null) {
-                val lyrics = lrcResponse.syncedLyrics ?: lrcResponse.plainLyrics
-                if (!lyrics.isNullOrBlank()) {
-                    Log.d("LyricsRepository", "Found lyrics on LRCLIB (${if (lrcResponse.syncedLyrics != null) "synced" else "plain"})")
-                    return@withContext lyrics
-                }
+            val lrcLyrics = fetchFromLrcLib(cleanedTitle, cleanedArtist, duration, rawTitle, rawArtist)
+            if (!lrcLyrics.isNullOrBlank()) {
+                Log.d("LyricsRepository", "Successfully fetched lyrics from LRCLIB")
+                return@withContext lrcLyrics
             }
         } catch (e: Exception) {
             if (e is CancellationException) throw e
-            if (e is SocketException || e.message?.contains("Socket closed", ignoreCase = true) == true) {
-                Log.w("LyricsRepository", "LRCLIB connection closed prematurely: ${e.message}")
-            } else {
-                Log.e("LyricsRepository", "LRCLIB failed: ${e.message}")
-            }
+            Log.w("LyricsRepository", "LRCLIB fetch error: ${e.message}")
         }
 
-        // 2. Fallback to Genius
+        // 2. Try Genius
         try {
-            Log.d("LyricsRepository", "Falling back to Genius for: $cleanTitle - $cleanArtist")
-            
-            Log.d("LyricsRepository", "Original: $songTitle | Cleaned: $cleanTitle")
-
-            // 2. Search for the song on Genius
-            var query = "$cleanTitle $cleanArtist"
-            
-            val response = try {
-                geniusApi.search(query, geniusToken)
-            } catch (e: Exception) {
-                if (e is CancellationException) throw e
-                if (e is SocketException || e.message?.contains("Socket closed", ignoreCase = true) == true) {
-                    Log.w("LyricsRepository", "Search failed due to closed socket: $query")
-                } else {
-                    Log.e("LyricsRepository", "Search failed for query: $query", e)
-                }
-                null
-            }
-            
-            val searchResponse = if (response?.response?.hits.isNullOrEmpty()) {
-                // Fallback: try searching with only the title if combined search fails
-                query = cleanTitle
-                try {
-                    geniusApi.search(query, geniusToken)
-                } catch (e: Exception) {
-                    if (e is CancellationException) throw e
-                    if (e is SocketException || e.message?.contains("Socket closed", ignoreCase = true) == true) {
-                        Log.w("LyricsRepository", "Fallback search failed due to closed socket: $query")
-                    } else {
-                        Log.e("LyricsRepository", "Fallback search failed for query: $query", e)
-                    }
-                    null
-                }
-            } else {
-                response
-            }
-
-            val hits = searchResponse?.response?.hits ?: emptyList()
-            // Filter by type "song" to ensure we are dealing with song results
-            val songHits = hits.filter { it.type == "song" || it.type == null }
-
-            val finalResult = songHits.find { hit ->
-                val resultTitle = hit.result?.title?.lowercase() ?: ""
-                val resultArtist = hit.result?.artistNames?.lowercase() ?: ""
-                
-                // Strict matching for Genius to avoid wrong lyrics for non-English songs
-                // Check if cleaned title and artist overlap significantly with results
-                val titleMatch = resultTitle.contains(cleanTitle.lowercase()) || cleanTitle.lowercase().contains(resultTitle)
-                val artistMatch = resultArtist.contains(cleanArtist.lowercase()) || cleanArtist.lowercase().contains(resultArtist)
-                
-                titleMatch && artistMatch
-            }?.result // Removed the risky fallback to songHits.firstOrNull()?.result
-            
-            val lyricsUrl = finalResult?.url
-            if (lyricsUrl != null) {
-                Log.d("LyricsRepository", "Found lyrics URL: $lyricsUrl")
-                
-                val request = Request.Builder()
-                    .url(lyricsUrl)
-                    .header("User-Agent", userAgent)
-                    .build()
-                
-                val doc = try {
-                    okHttpClient.newCall(request).execute().use { response ->
-                        if (!response.isSuccessful) throw IOException("Unexpected code $response")
-                        Jsoup.parse(response.body?.string() ?: "", lyricsUrl)
-                    }
-                } catch (e: Exception) {
-                    if (e is CancellationException) throw e
-                    throw e
-                }
-                
-                // 3. Precise HTML Selection
-                // Targeting strictly the lyrics lines.
-                val lyricsElements = doc.select("div[class^=Lyrics__Container]")
-                
-                var rawLyrics = ""
-                if (lyricsElements.isNotEmpty()) {
-                    rawLyrics = lyricsElements.joinToString("\n\n") { element ->
-                        element.html()
-                            .replace("<br>", "\n")
-                            .replace("</div>", "\n")
-                            .replace("<br />", "\n")
-                            .let { Jsoup.parse(it).text() }
-                    }
-                } else {
-                    // Fallback for older layout or specific variants
-                    val legacyLyrics = doc.select(".lyrics, #lyrics-root").firstOrNull()
-                    if (legacyLyrics != null) {
-                        rawLyrics = legacyLyrics.text()
-                    }
-                }
-
-                if (rawLyrics.isNotBlank()) {
-                    // 4. Reliable Cleaning & Metadata Removal
-                    val cleanedLyrics = rawLyrics
-                        // Remove common Genius header junk: "[X] Contributors Translations ... [Song Title] Lyrics"
-                        .replace(LYRICS_HEADER_REGEX, "")
-                        // Remove "Embed" and trailing garbage often found at the end of Genius scrapes
-                        .replace(EMBED_CLEAN_REGEX, "")
-                        // Re-insert newlines before song section headers like [Verse 1]
-                        .replace(SECTION_HEADER_REGEX, "\n\n$0\n")
-                        // Fix instances where words are joined together because of tag removal (e.g. "endVerse" -> "end\nVerse")
-                        .replace(WORD_JOIN_REGEX, "\n") 
-                        // Clean up excessive whitespace
-                        .replace(WHITESPACE_REGEX, "\n\n")
-                        .trim()
-                    
-                    if (cleanedLyrics.isNotBlank()) {
-                        return@withContext cleanedLyrics
-                    }
-                }
+            val geniusLyrics = fetchFromGenius(cleanedTitle, cleanedArtist)
+            if (!geniusLyrics.isNullOrBlank()) {
+                Log.d("LyricsRepository", "Successfully fetched lyrics from Genius")
+                return@withContext geniusLyrics
             }
         } catch (e: Exception) {
             if (e is CancellationException) throw e
-            if (e is SocketException || e.message?.contains("Socket closed", ignoreCase = true) == true) {
-                Log.w("LyricsRepository", "Genius connection closed prematurely: ${e.message}")
-            } else {
-                Log.e("LyricsRepository", "Error fetching from Genius: ${e.javaClass.simpleName}", e)
+            Log.w("LyricsRepository", "Genius fetch error: ${e.message}")
+        }
+
+        // 3. Fallback: OVH Public Lyrics API
+        try {
+            val ovhLyrics = fetchFromOvh(cleanedTitle, cleanedArtist)
+            if (!ovhLyrics.isNullOrBlank()) {
+                Log.d("LyricsRepository", "Successfully fetched lyrics from OVH API")
+                return@withContext ovhLyrics
             }
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            Log.w("LyricsRepository", "OVH fetch error: ${e.message}")
         }
 
         "Lyrics not found."
+    }
+
+    private suspend fun fetchFromLrcLib(
+        title: String,
+        artist: String,
+        duration: Int?,
+        rawTitle: String,
+        rawArtist: String
+    ): String? {
+        // Try precise GET first with duration
+        try {
+            val exact = lrcLibApi.getLyrics(artist = artist, title = title, duration = duration)
+            val lyrics = exact?.syncedLyrics ?: exact?.plainLyrics
+            if (!lyrics.isNullOrBlank()) return lyrics
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+        }
+
+        // Try precise GET without duration
+        try {
+            val exactNoDuration = lrcLibApi.getLyrics(artist = artist, title = title)
+            val lyrics = exactNoDuration?.syncedLyrics ?: exactNoDuration?.plainLyrics
+            if (!lyrics.isNullOrBlank()) return lyrics
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+        }
+
+        // Try SEARCH queries
+        val searchQueries = linkedSetOf(
+            "$title $artist",
+            title,
+            "$rawTitle $rawArtist",
+            rawTitle
+        )
+
+        var bestCandidate: LrcLibResponse? = null
+
+        for (query in searchQueries) {
+            if (query.isBlank()) continue
+            val results = try {
+                lrcLibApi.search(query)
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                emptyList()
+            }
+
+            if (results.isNotEmpty()) {
+                // Look for synced lyrics first
+                val syncedMatch = results.firstOrNull { 
+                    !it.syncedLyrics.isNullOrBlank() && (
+                        it.trackName?.contains(title, ignoreCase = true) == true ||
+                        title.contains(it.trackName ?: "", ignoreCase = true)
+                    )
+                } ?: results.firstOrNull { !it.syncedLyrics.isNullOrBlank() }
+
+                if (syncedMatch != null) {
+                    return syncedMatch.syncedLyrics
+                }
+
+                // Keep best plain lyrics candidate if no synced lyrics
+                if (bestCandidate == null) {
+                    bestCandidate = results.firstOrNull { !it.plainLyrics.isNullOrBlank() }
+                }
+            }
+        }
+
+        return bestCandidate?.syncedLyrics ?: bestCandidate?.plainLyrics
+    }
+
+    private suspend fun fetchFromGenius(
+        title: String,
+        artist: String
+    ): String? {
+        var lyricsUrl: String? = null
+
+        // Method A: Official Genius API if token is provided
+        if (geniusToken.isNotBlank()) {
+            try {
+                val query = "$title $artist"
+                val response = geniusApi.search(query, geniusToken)
+                val hits = response.response?.hits ?: emptyList()
+                val match = hits.firstOrNull { hit ->
+                    val hitTitle = hit.result?.title ?: ""
+                    hitTitle.contains(title, ignoreCase = true) || title.contains(hitTitle, ignoreCase = true)
+                } ?: hits.firstOrNull()
+                lyricsUrl = match?.result?.url
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                Log.w("LyricsRepository", "Genius API token search failed: ${e.message}")
+            }
+        }
+
+        // Method B: Genius Public Multi-Search endpoint
+        if (lyricsUrl.isNullOrBlank()) {
+            try {
+                val encodedQuery = URLEncoder.encode("$title $artist", "UTF-8")
+                val searchUrl = "https://genius.com/api/search/multi?q=$encodedQuery"
+                val request = Request.Builder()
+                    .url(searchUrl)
+                    .header("User-Agent", userAgent)
+                    .build()
+                
+                val jsonStr = okHttpClient.newCall(request).execute().use { response ->
+                    if (response.isSuccessful) response.body?.string() else null
+                }
+
+                if (!jsonStr.isNullOrBlank()) {
+                    val jsonObj = JSONObject(jsonStr)
+                    val sections = jsonObj.optJSONObject("response")?.optJSONArray("sections")
+                    if (sections != null) {
+                        for (i in 0 until sections.length()) {
+                            val sec = sections.getJSONObject(i)
+                            val type = sec.optString("type")
+                            if (type == "song" || type == "top_hit") {
+                                val hits = sec.optJSONArray("hits")
+                                if (hits != null && hits.length() > 0) {
+                                    for (h in 0 until hits.length()) {
+                                        val hitObj = hits.getJSONObject(h).optJSONObject("result")
+                                        val url = hitObj?.optString("url")
+                                        if (!url.isNullOrBlank() && url.contains("lyrics")) {
+                                            lyricsUrl = url
+                                            break
+                                        }
+                                    }
+                                    if (!lyricsUrl.isNullOrBlank()) break
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                Log.w("LyricsRepository", "Genius public multi-search failed: ${e.message}")
+            }
+        }
+
+        if (lyricsUrl.isNullOrBlank()) return null
+
+        // Fetch HTML page from Genius URL and parse lyrics content
+        return scrapeGeniusUrl(lyricsUrl)
+    }
+
+    private fun scrapeGeniusUrl(lyricsUrl: String): String? {
+        try {
+            val request = Request.Builder()
+                .url(lyricsUrl)
+                .header("User-Agent", userAgent)
+                .build()
+
+            val doc = okHttpClient.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) return null
+                Jsoup.parse(response.body?.string() ?: "", lyricsUrl)
+            }
+
+            val lyricsElements = doc.select("div[class^=Lyrics__Container], div[data-lyrics-container=true]")
+            var rawLyrics = ""
+
+            if (lyricsElements.isNotEmpty()) {
+                rawLyrics = lyricsElements.joinToString("\n\n") { element ->
+                    element.html()
+                        .replace("<br>", "\n")
+                        .replace("<br />", "\n")
+                        .replace("</div>", "\n")
+                        .let { Jsoup.parse(it).text() }
+                }
+            } else {
+                val legacyLyrics = doc.select(".lyrics, #lyrics-root").firstOrNull()
+                if (legacyLyrics != null) {
+                    rawLyrics = legacyLyrics.text()
+                }
+            }
+
+            if (rawLyrics.isNotBlank()) {
+                val cleaned = rawLyrics
+                    .replace(LYRICS_HEADER_REGEX, "")
+                    .replace(EMBED_CLEAN_REGEX, "")
+                    .replace(SECTION_HEADER_REGEX, "\n\n$0\n")
+                    .replace(WORD_JOIN_REGEX, "\n")
+                    .replace(WHITESPACE_REGEX, "\n\n")
+                    .trim()
+
+                if (cleaned.isNotBlank()) {
+                    return cleaned
+                }
+            }
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            Log.e("LyricsRepository", "Error scraping Genius URL: $lyricsUrl", e)
+        }
+        return null
+    }
+
+    private fun fetchFromOvh(title: String, artist: String): String? {
+        if (title.isBlank() || artist.isBlank()) return null
+        try {
+            val encodedArtist = URLEncoder.encode(artist, "UTF-8")
+            val encodedTitle = URLEncoder.encode(title, "UTF-8")
+            val url = "https://api.lyrics.ovh/v1/$encodedArtist/$encodedTitle"
+            val request = Request.Builder()
+                .url(url)
+                .header("User-Agent", userAgent)
+                .build()
+
+            val jsonStr = okHttpClient.newCall(request).execute().use { response ->
+                if (response.isSuccessful) response.body?.string() else null
+            }
+
+            if (!jsonStr.isNullOrBlank()) {
+                val jsonObj = JSONObject(jsonStr)
+                val lyrics = jsonObj.optString("lyrics")
+                if (!lyrics.isNullOrBlank()) {
+                    return lyrics.trim()
+                }
+            }
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+        }
+        return null
     }
 }

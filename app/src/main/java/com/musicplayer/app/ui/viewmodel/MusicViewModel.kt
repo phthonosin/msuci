@@ -218,6 +218,10 @@ class MusicViewModel @Inject constructor(
         
         if (artistLower.contains("d4vd")) return false
         
+        // Strictly exclude Official Music Videos to maintain lyric sync stability
+        val mvBlacklist = listOf("official video", "music video", "official music video", "mv")
+        if (mvBlacklist.any { combined.contains(it) }) return false
+
         val blacklist = listOf("top 10", "trending", "1 hour", "remix", "slowed", "reverb", "full album", "compilation", "playlist", "parody", "version", "live", "bollywood", "kollywood")
         return blacklist.none { combined.contains(it) }
     }
@@ -528,7 +532,7 @@ class MusicViewModel @Inject constructor(
             if (detectedLanguage != null && candidates.size < 15) {
                 try {
                     // Include real artist/title to get related content instead of just generic top charts
-                    val langQuery = "songs like $realTitle $realArtist $detectedLanguage"
+                    val langQuery = "songs like $realTitle $realArtist $detectedLanguage lyrics"
                     val results = YoutubeDlUtil.search(getApplication(), langQuery)
                     mutex.withLock { 
                         candidates.addAll(results.filter { it.id != seedSong.id && isSongValidForQueuing(it) }.take(15)) 
@@ -544,7 +548,7 @@ class MusicViewModel @Inject constructor(
                     // Take more artists and more songs per artist for better variety
                     val artistTracks = similarArtists.take(5).flatMap { artist ->
                         try {
-                            val searchQuery = if (detectedLanguage != null) "${artist.name} songs $detectedLanguage" else "top songs by ${artist.name}"
+                            val searchQuery = if (detectedLanguage != null) "${artist.name} songs $detectedLanguage lyrics" else "top songs by ${artist.name} lyrics"
                             val results = YoutubeDlUtil.search(getApplication(), searchQuery)
                             results.filter { isSongValidForQueuing(it) }.shuffled().take(5)
                         } catch (e: Exception) { emptyList() }
@@ -568,7 +572,7 @@ class MusicViewModel @Inject constructor(
             if (candidates.isEmpty()) {
                 Log.d("Qwali4", "All tiers failed, using Popular fallback")
                 try {
-                    val fallbackQuery = if (detectedLanguage != null) "popular $detectedLanguage music" else "popular music 2024"
+                    val fallbackQuery = if (detectedLanguage != null) "popular $detectedLanguage music lyrics" else "popular music 2024 lyrics"
                     val fallback = YoutubeDlUtil.search(getApplication(), fallbackQuery)
                     mutex.withLock { candidates.addAll(fallback.filter { isSongValidForQueuing(it) }.shuffled().take(20)) }
                 } catch (e: Exception) {}
@@ -690,42 +694,33 @@ class MusicViewModel @Inject constructor(
     private fun extractArtistAndTitle(artist: String, title: String): Pair<String, String> {
         val separators = listOf(" - ", " – ", " — ", " | ", ": ", " ~ ")
         val artistLower = artist.lowercase()
-        
-        // If uploader is a known studio, don't use it for matching parts
-        val isStudio = listOf("music", "series", "zee", "sony", "aditya", "lahari", "tips", "venus", "mrt", "mass", "think", "u1", "channel", "official").any { artistLower.contains(it) }
 
         for (sep in separators) {
             if (title.contains(sep)) {
                 val parts = title.split(sep, limit = 2)
                 val part1 = parts[0].trim()
                 val part2 = parts[1].trim()
-                
+
                 if (part1.isEmpty() || part2.isEmpty()) continue
 
                 val part1Lower = part1.lowercase()
                 val part2Lower = part2.lowercase()
 
-                // Check for uploader match (only if not a studio)
-                if (!isStudio) {
-                    val p1MatchesArtist = part1Lower.contains(artistLower) || artistLower.contains(part1Lower)
-                    val p2MatchesArtist = part2Lower.contains(artistLower) || artistLower.contains(part2Lower)
+                val p1MatchesArtist = part1Lower.contains(artistLower) || artistLower.contains(part1Lower)
+                val p2MatchesArtist = part2Lower.contains(artistLower) || artistLower.contains(part2Lower)
 
-                    if (p1MatchesArtist && !p2MatchesArtist) return Pair(part1, cleanMetadata(part2))
-                    if (p2MatchesArtist && !p1MatchesArtist) return Pair(part2, cleanMetadata(part1))
+                if (p1MatchesArtist && !p2MatchesArtist) {
+                    return Pair(part1, cleanMetadata(part2))
+                }
+                if (p2MatchesArtist && !p1MatchesArtist) {
+                    return Pair(part2, cleanMetadata(part1))
                 }
 
-                // Keyword heuristic: Check if one part is clearly a title metadata (Official Video, 8K, etc.)
-                val titleKeywords = listOf("song", "video", "official", "audio", "full", "hd", "4k", "lyrical", "movie", "film", "1080p")
-                val p1HasTitleKeywords = titleKeywords.any { part1Lower.contains(it) }
-                val p2HasTitleKeywords = titleKeywords.any { part2Lower.contains(it) }
+                val cleanP1 = cleanMetadata(part1)
+                val cleanP2 = cleanMetadata(part2)
 
-                if (p2HasTitleKeywords && !p1HasTitleKeywords) {
-                    // Part 2 looks like "HD Video Song", so Part 1 is the Title
-                    // We return Artist=artist (uploader) and Title=Part 1
-                    return Pair(artist, cleanMetadata(part1))
-                } else if (p1HasTitleKeywords && !p2HasTitleKeywords) {
-                    // Part 1 looks like metadata, so Part 2 is the Title
-                    return Pair(artist, cleanMetadata(part2))
+                if (cleanP1.isNotBlank() && cleanP2.isNotBlank()) {
+                    return Pair(cleanP1, cleanP2)
                 }
             }
         }
@@ -1029,13 +1024,27 @@ class MusicViewModel @Inject constructor(
         }
     }
 
-    private suspend fun fetchLyrics(song: Song) {
+    fun refetchLyrics(song: Song) {
+        viewModelScope.launch {
+            _lyrics.value = "Searching for lyrics..."
+            _syncedLyrics.value = null
+            fetchLyrics(song, forceRefresh = true)
+        }
+    }
+
+    private suspend fun fetchLyrics(song: Song, forceRefresh: Boolean = false) {
         try {
-            val savedSong = songRepository.getSongById(song.id)
-            if (savedSong?.lyrics != null && savedSong.lyrics.isNotBlank()) {
-                _lyrics.value = savedSong.lyrics
-                _syncedLyrics.value = LyricsParser.parse(savedSong.lyrics)
-                return
+            if (!forceRefresh) {
+                val savedSong = songRepository.getSongById(song.id)
+                val cached = savedSong?.lyrics
+                if (!cached.isNullOrBlank() && 
+                    !cached.startsWith("Error") && 
+                    !cached.startsWith("Failed") && 
+                    !cached.contains("not found")) {
+                    _lyrics.value = cached
+                    _syncedLyrics.value = LyricsParser.parse(cached)
+                    return
+                }
             }
 
             val (artist, title) = extractArtistAndTitle(song.artist, song.title)
@@ -1051,7 +1060,10 @@ class MusicViewModel @Inject constructor(
             _lyrics.value = lyricsResult
             _syncedLyrics.value = LyricsParser.parse(lyricsResult)
 
-            if (lyricsResult.isNotBlank() && !lyricsResult.startsWith("Error") && !lyricsResult.contains("not found")) {
+            if (lyricsResult.isNotBlank() && 
+                !lyricsResult.startsWith("Error") && 
+                !lyricsResult.startsWith("Failed") && 
+                !lyricsResult.contains("not found")) {
                 songRepository.insertSong(song.copy(lyrics = lyricsResult))
             }
         } catch (e: Exception) { 

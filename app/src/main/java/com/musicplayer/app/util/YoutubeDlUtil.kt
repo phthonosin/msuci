@@ -49,7 +49,8 @@ object YoutubeDlUtil {
         
         // Refine query for music if it's not a direct URL/ID
         val refinedQuery = if (!query.contains("youtube.com") && !query.contains("youtu.be")) {
-            "$query song"
+            // Strictly target lyric videos or official audio for sync compatibility
+            "$query lyrics"
         } else {
             query
         }
@@ -107,15 +108,21 @@ object YoutubeDlUtil {
         val combined = "$titleLower $artistLower"
         
         // 1. Blacklist specific words that indicate non-song content
+        // Also strictly exclude "Official Video" or "MV" to prevent lyric sync drift
         val blacklist = listOf(
             "vlog", "tutorial", "how to", "review", "reaction", "gaming", "gameplay", 
             "unboxing", "podcast", "interview", "full movie", "episode", "part 1", 
             "compilation", "best of 20", "top 10", "1 hour", "10 hours", "loop", 
-            "stream highlights", "funny moments", "news", "documentary"
+            "stream highlights", "funny moments", "news", "documentary", 
+            "official video", "music video", "official music video", "mv"
         )
         if (blacklist.any { combined.contains(it) }) return false
         
-        // 2. Filter by duration (most songs are between 1 and 10 minutes)
+        // 2. Prioritize lyric-related content
+        // If it's an official video (high budget), it likely has sync-breaking intros
+        if (titleLower.contains("official video") && !titleLower.contains("lyrics")) return false
+
+        // 3. Filter by duration (most songs are between 1 and 10 minutes)
         // 0 means unknown, we allow those to be safe
         if (song.duration > 0) {
             val minutes = song.duration / 1000 / 60
