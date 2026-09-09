@@ -56,14 +56,13 @@ android {
         }
     }
 
-    // Optimization: Split APKs by ABI. This prevents shipping FFmpeg binaries for architectures the user doesn't have.
-    // This will significantly reduce the download size from the Play Store/App install.
+    // Split APKs by ABI for optimized binary size while supporting modern devices and emulators
     splits {
         abi {
             isEnable = true
             reset()
             include("armeabi-v7a")
-            isUniversalApk = false
+            isUniversalApk = true
         }
     }
 

@@ -24,5 +24,6 @@ import androidx.room.Index
 )
 data class PlaylistSongCrossRef(
     val playlistId: String,
-    val songId: String
+    val songId: String,
+    val addedAt: Long = System.currentTimeMillis()
 )

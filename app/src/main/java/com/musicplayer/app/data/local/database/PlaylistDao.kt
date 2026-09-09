@@ -38,7 +38,7 @@ interface PlaylistDao {
 
     @RewriteQueriesToDropUnusedColumns
     @Transaction
-    @Query("SELECT * FROM songs INNER JOIN PlaylistSongCrossRef ON songs.id = PlaylistSongCrossRef.songId WHERE PlaylistSongCrossRef.playlistId = :playlistId")
+    @Query("SELECT * FROM songs INNER JOIN PlaylistSongCrossRef ON songs.id = PlaylistSongCrossRef.songId WHERE PlaylistSongCrossRef.playlistId = :playlistId ORDER BY PlaylistSongCrossRef.addedAt ASC")
     fun getSongsInPlaylist(playlistId: String): Flow<List<SongEntity>>
 
     @Insert(onConflict = OnConflictStrategy.IGNORE)

@@ -24,7 +24,7 @@ import com.musicplayer.app.data.local.database.entity.StreamUrlCacheEntity
         NotificationEntity::class,
         StreamUrlCacheEntity::class
     ],
-    version = 8,
+    version = 9,
     exportSchema = false
 )
 abstract class MusicDatabase : RoomDatabase() {
@@ -37,6 +37,11 @@ abstract class MusicDatabase : RoomDatabase() {
     abstract fun streamUrlCacheDao(): StreamUrlCacheDao
 
     companion object {
+        val MIGRATION_8_9 = object : Migration(8, 9) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE PlaylistSongCrossRef ADD COLUMN addedAt INTEGER NOT NULL DEFAULT 0")
+            }
+        }
         val MIGRATION_7_8 = object : Migration(7, 8) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("""

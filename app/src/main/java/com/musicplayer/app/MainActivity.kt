@@ -155,8 +155,7 @@ fun MainScreen(
                         val playlistId = backStackEntry.arguments?.getString("playlistId") ?: ""
                         PlaylistScreen(
                             playlistId = playlistId,
-                            onSongClick = { song ->
-                                musicViewModel.playSong(song)
+                            onSongClick = { _ ->
                                 navController.navigate("player")
                             },
                             onAddToFavorite = { musicViewModel.toggleFavorite(it) },

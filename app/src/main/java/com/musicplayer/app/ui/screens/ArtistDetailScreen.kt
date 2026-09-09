@@ -133,7 +133,7 @@ fun ArtistDetailScreen(
                                         selectedSongs = if (isSelected) selectedSongs - song else selectedSongs + song
                                         if (selectedSongs.isEmpty()) isSelectionMode = false
                                     } else {
-                                        musicViewModel.playSong(song)
+                                        musicViewModel.playPlaylistFromSong(topTracks, song)
                                     }
                                 },
                                 showSelection = isSelectionMode,

@@ -48,8 +48,11 @@ class MetadataRepository @Inject constructor(
     suspend fun getSimilarTracks(artist: String, track: String): List<LastFmSimilarTrack> {
         return try {
             val response = lastFmApi.getSimilarTracks(artist, track, lastFmApiKey)
-            response.similartracks.track
+            val tracks = response.similartracks.track
+            Log.d("MetadataRepo", "getSimilarTracks($artist, $track): ${tracks.size} results")
+            tracks
         } catch (e: Exception) {
+            Log.w("MetadataRepo", "getSimilarTracks FAILED for '$artist' - '$track'", e)
             emptyList()
         }
     }
@@ -57,8 +60,11 @@ class MetadataRepository @Inject constructor(
     suspend fun getTrackTags(artist: String, track: String): List<LastFmTag> {
         return try {
             val response = lastFmApi.getTrackInfo(artist, track, lastFmApiKey)
-            response.track?.toptags?.tag ?: emptyList()
+            val tags = response.track?.toptags?.tag ?: emptyList()
+            Log.d("MetadataRepo", "getTrackTags($artist, $track): ${tags.size} tags")
+            tags
         } catch (e: Exception) {
+            Log.w("MetadataRepo", "getTrackTags FAILED for '$artist' - '$track'", e)
             emptyList()
         }
     }
@@ -66,8 +72,11 @@ class MetadataRepository @Inject constructor(
     suspend fun getArtistTopTags(artist: String): List<LastFmTag> {
         return try {
             val response = lastFmApi.getArtistTopTags(artist, lastFmApiKey)
-            response.toptags?.tag ?: emptyList()
+            val tags = response.toptags?.tag ?: emptyList()
+            Log.d("MetadataRepo", "getArtistTopTags($artist): ${tags.size} tags")
+            tags
         } catch (e: Exception) {
+            Log.w("MetadataRepo", "getArtistTopTags FAILED for '$artist'", e)
             emptyList()
         }
     }
@@ -75,8 +84,11 @@ class MetadataRepository @Inject constructor(
     suspend fun getSimilarArtists(artist: String): List<LastFmArtistInfo> {
         return try {
             val response = lastFmApi.getSimilarArtists(artist, lastFmApiKey)
-            response.similarartists.artist
+            val artists = response.similarartists.artist
+            Log.d("MetadataRepo", "getSimilarArtists($artist): ${artists.size} results")
+            artists
         } catch (e: Exception) {
+            Log.w("MetadataRepo", "getSimilarArtists FAILED for '$artist'", e)
             emptyList()
         }
     }
@@ -84,8 +96,11 @@ class MetadataRepository @Inject constructor(
     suspend fun getTopTracksByTag(tag: String): List<LastFmTrackInfo> {
         return try {
             val response = lastFmApi.getTopTracksByTag(tag, lastFmApiKey)
-            response.tracks.track
+            val tracks = response.tracks.track
+            Log.d("MetadataRepo", "getTopTracksByTag($tag): ${tracks.size} results")
+            tracks
         } catch (e: Exception) {
+            Log.w("MetadataRepo", "getTopTracksByTag FAILED for '$tag'", e)
             emptyList()
         }
     }

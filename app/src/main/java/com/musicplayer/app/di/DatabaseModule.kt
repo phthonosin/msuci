@@ -36,7 +36,8 @@ object DatabaseModule {
             MusicDatabase.MIGRATION_4_5,
             MusicDatabase.MIGRATION_5_6,
             MusicDatabase.MIGRATION_6_7,
-            MusicDatabase.MIGRATION_7_8
+            MusicDatabase.MIGRATION_7_8,
+            MusicDatabase.MIGRATION_8_9
         )
         // Removed fallbackToDestructiveMigration() to protect user data from accidental wipes
         .build()

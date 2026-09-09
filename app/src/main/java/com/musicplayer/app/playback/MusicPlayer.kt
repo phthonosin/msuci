@@ -88,7 +88,12 @@ class MusicPlayer @Inject constructor(
     private val playerListener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             _playerState.update { it.copy(isPlaying = isPlaying) }
-            if (isPlaying) startProgressUpdate() else stopProgressUpdate()
+            if (isPlaying) {
+                isManuallyLoading = false
+                startProgressUpdate()
+            } else {
+                stopProgressUpdate()
+            }
         }
 
         override fun onPlaybackStateChanged(playbackState: Int) {
@@ -99,6 +104,7 @@ class MusicPlayer @Inject constructor(
         }
 
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+            isManuallyLoading = false
             updateStateFromController()
             mediaController?.volume = 1f
         }
@@ -108,8 +114,18 @@ class MusicPlayer @Inject constructor(
         }
         
         override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
-            Log.e(tag, "Player error: ${error.message}", error)
+            Log.e(tag, "Player error: ${error.errorCode} - ${error.message}", error)
             isManuallyLoading = false
+            
+            // Always auto-skip to next track on any player error to maintain playback flow
+            mediaController?.let { controller ->
+                if (controller.hasNextMediaItem()) {
+                    controller.seekToNextMediaItem()
+                    controller.prepare()
+                    controller.play()
+                }
+            }
+            
             updateStateFromController()
         }
     }
@@ -220,6 +236,31 @@ class MusicPlayer @Inject constructor(
                 controller.replaceMediaItem(i, mediaItem.buildUpon()
                     .setMediaMetadata(updatedMetadata)
                     .build())
+                break
+            }
+        }
+    }
+
+    /**
+     * Updates the URL of a song already in the queue.
+     */
+    fun updateSongUrl(songId: String, newUrl: String) {
+        val controller = mediaController ?: return
+        val timeline = controller.currentTimeline
+        if (timeline.isEmpty) return
+
+        val window = Timeline.Window()
+        for (i in 0 until timeline.windowCount) {
+            timeline.getWindow(i, window)
+            val mediaItem = window.mediaItem
+            if (mediaItem.mediaId == songId) {
+                val updatedItem = mediaItem.buildUpon()
+                    .setUri(newUrl.toUri())
+                    .build()
+                
+                controller.replaceMediaItem(i, updatedItem)
+                // Also update local cache
+                streamUrlCache[songId] = newUrl
                 break
             }
         }
@@ -341,6 +382,11 @@ class MusicPlayer @Inject constructor(
             if (url.isNotEmpty()) {
                 val mediaItem = createMediaItem(song, url)
                 controller.addMediaItem(mediaItem)
+                if (controller.playbackState == Player.STATE_ENDED || controller.playbackState == Player.STATE_IDLE) {
+                    controller.seekToDefaultPosition(controller.mediaItemCount - 1)
+                    controller.prepare()
+                    controller.play()
+                }
             }
         }
     }
@@ -352,6 +398,11 @@ class MusicPlayer @Inject constructor(
                 val mediaItem = createMediaItem(song, url)
                 val insertIndex = if (controller.mediaItemCount == 0) 0 else controller.currentMediaItemIndex + 1
                 controller.addMediaItem(insertIndex, mediaItem)
+                if (controller.playbackState == Player.STATE_ENDED || controller.playbackState == Player.STATE_IDLE) {
+                    controller.seekToDefaultPosition(insertIndex)
+                    controller.prepare()
+                    controller.play()
+                }
             }
         }
     }
@@ -398,6 +449,20 @@ class MusicPlayer @Inject constructor(
         }
     }
 
+    fun getPreviousSongId(): String? {
+        val controller = mediaController ?: return null
+        if (controller.hasPreviousMediaItem()) {
+            val timeline = controller.currentTimeline
+            val prevIndex = controller.previousMediaItemIndex
+            if (prevIndex != androidx.media3.common.C.INDEX_UNSET && prevIndex < timeline.windowCount) {
+                val window = Timeline.Window()
+                timeline.getWindow(prevIndex, window)
+                return window.mediaItem.mediaId
+            }
+        }
+        return null
+    }
+
     fun togglePlayPause() {
         mediaController?.let { if (it.isPlaying) it.pause() else it.play() }
     }
@@ -407,11 +472,33 @@ class MusicPlayer @Inject constructor(
     }
 
     fun skipNext() {
-        mediaController?.seekToNext()
+        mediaController?.let {
+            if (it.hasNextMediaItem()) {
+                it.seekToNextMediaItem()
+                if (it.playbackState == Player.STATE_IDLE || it.playbackState == Player.STATE_ENDED) {
+                    it.prepare()
+                }
+                it.play()
+            }
+        }
     }
 
     fun skipPrevious() {
-        mediaController?.seekToPrevious()
+        mediaController?.let {
+            if (it.hasPreviousMediaItem()) {
+                it.seekToPreviousMediaItem()
+                if (it.playbackState == Player.STATE_IDLE || it.playbackState == Player.STATE_ENDED) {
+                    it.prepare()
+                }
+                it.play()
+            } else {
+                it.seekTo(0)
+                if (it.playbackState == Player.STATE_IDLE || it.playbackState == Player.STATE_ENDED) {
+                    it.prepare()
+                }
+                it.play()
+            }
+        }
     }
 
     fun setShuffleEnabled(enabled: Boolean) {

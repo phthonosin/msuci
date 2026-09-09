@@ -48,7 +48,7 @@ class PlaylistRepository @Inject constructor(
         }
 
     suspend fun addSongToPlaylist(songId: String, playlistId: String) {
-        playlistDao.insertSongToPlaylist(PlaylistSongCrossRef(playlistId, songId))
+        playlistDao.insertSongToPlaylist(PlaylistSongCrossRef(playlistId, songId, System.currentTimeMillis()))
     }
 
     suspend fun removeSongFromPlaylist(songId: String, playlistId: String) {

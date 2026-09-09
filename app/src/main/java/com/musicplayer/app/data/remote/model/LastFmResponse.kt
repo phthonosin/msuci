@@ -65,16 +65,16 @@ data class LastFmImage(
 )
 
 data class LastFmSearchResponse(
-    val results: LastFmSearchResults
+    val results: LastFmSearchResults = LastFmSearchResults()
 )
 
 data class LastFmSearchResults(
     @SerializedName("trackmatches")
-    val trackmatches: LastFmTrackMatches
+    val trackmatches: LastFmTrackMatches = LastFmTrackMatches()
 )
 
 data class LastFmTrackMatches(
-    val track: List<LastFmSearchTrack>
+    val track: List<LastFmSearchTrack> = emptyList()
 )
 
 data class LastFmSearchTrack(
@@ -85,11 +85,11 @@ data class LastFmSearchTrack(
 )
 
 data class LastFmSimilarTracksResponse(
-    val similartracks: LastFmSimilarTracks
+    val similartracks: LastFmSimilarTracks = LastFmSimilarTracks()
 )
 
 data class LastFmSimilarTracks(
-    val track: List<LastFmSimilarTrack>
+    val track: List<LastFmSimilarTrack> = emptyList()
 )
 
 data class LastFmSimilarTrack(
@@ -100,17 +100,17 @@ data class LastFmSimilarTrack(
 )
 
 data class LastFmSimilarArtistsResponse(
-    val similarartists: LastFmSimilarArtists
+    val similarartists: LastFmSimilarArtists = LastFmSimilarArtists()
 )
 
 data class LastFmSimilarArtists(
-    val artist: List<LastFmArtistInfo>
+    val artist: List<LastFmArtistInfo> = emptyList()
 )
 
 data class LastFmTopTracksResponse(
-    val tracks: LastFmTopTracks
+    val tracks: LastFmTopTracks = LastFmTopTracks()
 )
 
 data class LastFmTopTracks(
-    val track: List<LastFmTrackInfo>
+    val track: List<LastFmTrackInfo> = emptyList()
 )

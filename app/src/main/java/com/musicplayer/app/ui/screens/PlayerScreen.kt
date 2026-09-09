@@ -1,5 +1,8 @@
 package com.musicplayer.app.ui.screens
 
+import android.app.Activity
+import android.util.Log
+import android.view.KeyEvent
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.*
 import androidx.compose.animation.core.animateFloatAsState
@@ -10,6 +13,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.layout.*
@@ -44,10 +49,17 @@ import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.draw.shadow
+import androidx.compose.foundation.focusable
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.onKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -68,6 +80,7 @@ import com.musicplayer.app.ui.components.MusicWaveLoading
 import com.musicplayer.app.ui.components.PlayerControls
 import com.musicplayer.app.ui.viewmodel.AppViewModel
 import com.musicplayer.app.ui.viewmodel.MusicViewModel
+import kotlinx.coroutines.delay
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -91,6 +104,7 @@ fun PlayerScreen(
 
     var showLyricsSheet by remember { mutableStateOf(false) }
     var showQueueSheet by remember { mutableStateOf(false) }
+    var isOledGestureMode by remember { mutableStateOf(false) }
     var showPlaylistDialog by remember { mutableStateOf(false) }
     var showInfoDialog by remember { mutableStateOf(false) }
     
@@ -386,6 +400,18 @@ fun PlayerScreen(
                         Icon(
                             imageVector = Icons.AutoMirrored.Filled.Notes,
                             contentDescription = "Lyrics",
+                            tint = Color.White,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+
+                    IconButton(
+                        onClick = { isOledGestureMode = true },
+                        modifier = Modifier.size(48.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.TouchApp,
+                            contentDescription = "OLED Gesture Mode",
                             tint = Color.White,
                             modifier = Modifier.size(20.dp)
                         )
@@ -1038,6 +1064,124 @@ fun PlayerScreen(
             }
         }
 
+        AnimatedVisibility(
+            visible = isOledGestureMode,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier.fillMaxSize()
+        ) {
+            BackHandler { isOledGestureMode = false }
+
+            val activity = (LocalContext.current as? Activity)
+
+            DisposableEffect(isOledGestureMode) {
+                if (isOledGestureMode && activity != null) {
+                    Log.d("OledGestureMode", "Entered OLED Touch Gesture Mode (Screen brightness dimmed to 0.001)")
+                    val lp = activity.window.attributes
+                    val originalBrightness = lp.screenBrightness
+                    lp.screenBrightness = 0.001f
+                    activity.window.attributes = lp
+
+                    onDispose {
+                        Log.d("OledGestureMode", "Exited OLED Touch Gesture Mode (Restored screen brightness)")
+                        lp.screenBrightness = originalBrightness
+                        activity.window.attributes = lp
+                    }
+                } else {
+                    onDispose { }
+                }
+            }
+
+            var gestureFeedbackText by remember { mutableStateOf<String?>(null) }
+            var gestureFeedbackIcon by remember { mutableStateOf<ImageVector?>(null) }
+
+            LaunchedEffect(gestureFeedbackText) {
+                if (gestureFeedbackText != null) {
+                    delay(800L)
+                    gestureFeedbackText = null
+                    gestureFeedbackIcon = null
+                }
+            }
+
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black)
+                    .pointerInput(Unit) {
+                        detectTapGestures(
+                            onTap = {
+                                Log.d("OledGestureMode", "Single Tap detected -> Toggle Play/Pause")
+                                musicViewModel.togglePlayPause()
+                                gestureFeedbackText = if (playerState.isPlaying) "Paused" else "Playing"
+                                gestureFeedbackIcon = if (playerState.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow
+                            },
+                            onDoubleTap = {
+                                Log.d("OledGestureMode", "Double Tap on screen detected -> Exiting OLED Touch Gesture Mode")
+                                isOledGestureMode = false
+                            }
+                        )
+                    }
+                    .pointerInput(Unit) {
+                        var totalDragX = 0f
+                        var dragHandled = false
+                        detectHorizontalDragGestures(
+                            onDragStart = {
+                                totalDragX = 0f
+                                dragHandled = false
+                            },
+                            onDragEnd = {
+                                if (!dragHandled) {
+                                    if (totalDragX < -120f) {
+                                        Log.d("OledGestureMode", "Swipe Left detected (Delta=$totalDragX px) -> Next Track")
+                                        musicViewModel.skipNext()
+                                        gestureFeedbackText = "Next Track"
+                                        gestureFeedbackIcon = Icons.Rounded.SkipNext
+                                    } else if (totalDragX > 120f) {
+                                        Log.d("OledGestureMode", "Swipe Right detected (Delta=$totalDragX px) -> Previous Track")
+                                        musicViewModel.skipPrevious()
+                                        gestureFeedbackText = "Previous Track"
+                                        gestureFeedbackIcon = Icons.Rounded.SkipPrevious
+                                    }
+                                }
+                            },
+                            onHorizontalDrag = { change, dragAmount ->
+                                change.consume()
+                                totalDragX += dragAmount
+                            }
+                        )
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                // Ultra-Dim Fading Feedback
+                if (gestureFeedbackText != null) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center,
+                        modifier = Modifier.padding(24.dp)
+                    ) {
+                        if (gestureFeedbackIcon != null) {
+                            Icon(
+                                imageVector = gestureFeedbackIcon!!,
+                                contentDescription = null,
+                                tint = Color.White.copy(alpha = 0.15f),
+                                modifier = Modifier.size(56.dp)
+                            )
+                            Spacer(modifier = Modifier.height(8.dp))
+                        }
+
+                        Text(
+                            text = gestureFeedbackText!!,
+                            style = MaterialTheme.typography.bodyMedium.copy(
+                                fontWeight = FontWeight.Bold,
+                                shadow = textShadow
+                            ),
+                            color = Color.White.copy(alpha = 0.15f)
+                        )
+                    }
+                }
+            }
+        }
+
         if (showSongMenu && selectedSongForMenu != null) {
             val (index, song) = selectedSongForMenu!!
             ModalBottomSheet(
@@ -1200,7 +1344,7 @@ fun PlayerScreen(
 @Composable
 fun ModernMenuItem(
     text: String,
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    icon: ImageVector,
     color: Color = Color.White,
     onClick: () -> Unit
 ) {

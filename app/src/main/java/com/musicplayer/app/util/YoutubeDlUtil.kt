@@ -138,16 +138,16 @@ object YoutubeDlUtil {
     fun getVideoInfo(context: Context, url: String): VideoInfo? {
         if (!isInitialized) init(context.applicationContext)
         
-        // Simplified strategy list: Try the most reliable ones first
         val clientStrategies = listOf(
             "android,web",
             "ios,web",
-            "tv,web"
+            "tv,web",
+            "web",
+            ""
         )
         
         for (strategy in clientStrategies) {
             try {
-                // IMPROVED: Format string prioritizes high bitrate Opus (webm) then AAC (m4a)
                 val formatString = "bestaudio[abr>=160][ext=webm]/bestaudio[abr>=128][ext=m4a]/bestaudio/best"
                 
                 val request = YoutubeDLRequest(url).apply {
@@ -157,7 +157,9 @@ object YoutubeDlUtil {
                     addOption("--geo-bypass")
                     addOption("--skip-download")
                     addOption("--no-cache-dir")
-                    addOption("--extractor-args", "youtube:player_client=$strategy")
+                    if (strategy.isNotEmpty()) {
+                        addOption("--extractor-args", "youtube:player_client=$strategy")
+                    }
                 }
                 val info = YoutubeDL.getInstance().getInfo(request)
                 if (info.url != null) {
@@ -165,6 +167,22 @@ object YoutubeDlUtil {
                 }
             } catch (e: Exception) { }
         }
+
+        // Fallback with generic bestaudio/best format if restricted format failed
+        try {
+            val fallbackRequest = YoutubeDLRequest(url).apply {
+                addOption("-f", "bestaudio/best")
+                addOption("--no-warnings")
+                addOption("--socket-timeout", "10")
+                addOption("--geo-bypass")
+                addOption("--skip-download")
+                addOption("--no-cache-dir")
+            }
+            val info = YoutubeDL.getInstance().getInfo(fallbackRequest)
+            if (info.url != null) {
+                return info
+            }
+        } catch (e: Exception) { }
         
         return null
     }
