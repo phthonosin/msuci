@@ -213,6 +213,19 @@ class MusicPlayer @Inject constructor(
         _playerState.update { it.copy(currentSong = song) }
     }
 
+    private fun String?.toUriSafely(): android.net.Uri {
+        if (this.isNullOrBlank()) return android.net.Uri.EMPTY
+        return try {
+            this.toUri()
+        } catch (e: Exception) {
+            try {
+                android.net.Uri.parse(this)
+            } catch (e2: Exception) {
+                android.net.Uri.EMPTY
+            }
+        }
+    }
+
     /**
      * Updates the metadata (title, artist, artwork) for a specific song in the current queue.
      */
@@ -230,7 +243,7 @@ class MusicPlayer @Inject constructor(
                 val updatedMetadata = mediaItem.mediaMetadata.buildUpon()
                     .setTitle(song.title)
                     .setArtist(song.artist)
-                    .setArtworkUri(song.thumbnailUrl.toUri())
+                    .setArtworkUri(song.thumbnailUrl.toUriSafely())
                     .build()
                 
                 controller.replaceMediaItem(i, mediaItem.buildUpon()
@@ -255,7 +268,7 @@ class MusicPlayer @Inject constructor(
             val mediaItem = window.mediaItem
             if (mediaItem.mediaId == songId) {
                 val updatedItem = mediaItem.buildUpon()
-                    .setUri(newUrl.toUri())
+                    .setUri(newUrl.toUriSafely())
                     .build()
                 
                 controller.replaceMediaItem(i, updatedItem)
@@ -268,13 +281,13 @@ class MusicPlayer @Inject constructor(
 
     private fun createMediaItem(song: Song, url: String): MediaItem {
         val builder = MediaItem.Builder()
-            .setUri(url)
+            .setUri(url.toUriSafely())
             .setMediaId(song.id)
             .setMediaMetadata(
                 MediaMetadata.Builder()
                     .setTitle(song.title)
                     .setArtist(song.artist)
-                    .setArtworkUri(song.thumbnailUrl.toUri())
+                    .setArtworkUri(song.thumbnailUrl.toUriSafely())
                     .build()
             )
             

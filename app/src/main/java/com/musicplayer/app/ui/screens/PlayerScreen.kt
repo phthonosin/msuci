@@ -611,14 +611,15 @@ fun PlayerScreen(
                             }
                         }
 
-                        if (!syncedLyrics.isNullOrEmpty()) {
+                        val safeLyrics = syncedLyrics
+                        if (!safeLyrics.isNullOrEmpty()) {
                             SelectionContainer {
                                 LazyColumn(
                                     state = listState,
                                     modifier = Modifier.fillMaxSize(),
                                     contentPadding = PaddingValues(vertical = 32.dp)
                                 ) {
-                                    itemsIndexed(syncedLyrics!!, key = { index, _ -> index }) { index, line ->
+                                    itemsIndexed(safeLyrics, key = { index, _ -> index }) { index, line ->
                                         val isCurrent = index == currentLyricIndex
                                         val opacity by animateFloatAsState(
                                             targetValue = if (isCurrent) 1f else 0.4f,

@@ -375,10 +375,10 @@ class MusicViewModel @Inject constructor(
                 if (songId == null || isLoading) return@onEach
                 
                 val currentSong = playerState.value.currentSong ?: return@onEach
-                val currentQueue = playerState.value.queue
+                val actualQueue = musicPlayer.playerState.value.queue
 
                 if (activePlaylist != null) {
-                    val playlist = activePlaylist!!
+                    val playlist = activePlaylist ?: return@onEach
                     val currentIndex = playlist.indexOfFirst { it.id == songId }
                     
                     if (currentIndex != -1) {
@@ -386,7 +386,7 @@ class MusicViewModel @Inject constructor(
                         var lookAhead = 1
                         while (songsToLoad.size < 8 && currentIndex + lookAhead < playlist.size) {
                             val nextSong = playlist[currentIndex + lookAhead]
-                            if (currentQueue.none { it.id == nextSong.id }) {
+                            if (actualQueue.none { it.id == nextSong.id }) {
                                 songsToLoad.add(nextSong)
                             }
                             lookAhead++
@@ -401,7 +401,7 @@ class MusicViewModel @Inject constructor(
                         }
 
                         val remainingInPlaylist = playlist.size - 1 - currentIndex
-                        if (remainingInPlaylist == 0 && currentQueue.isEmpty() && playerState.value.repeatMode == 0 && lastDiscoverySeedId != songId) {
+                        if (remainingInPlaylist == 0 && actualQueue.isEmpty() && playerState.value.repeatMode == 0 && lastDiscoverySeedId != songId) {
                             lastDiscoverySeedId = songId
                             discoveryJob?.cancel()
                             discoveryJob = viewModelScope.launch {
@@ -455,8 +455,9 @@ class MusicViewModel @Inject constructor(
 
     private fun loadAndQueueNext(song: Song, bypassValidation: Boolean = false) {
         if (processingIds.value.contains(song.id)) return
-        if (playerState.value.queue.any { it.id == song.id }) return
-        if (playerState.value.queue.size >= 50) return
+        val actualQueue = musicPlayer.playerState.value.queue
+        if (actualQueue.any { it.id == song.id }) return
+        if (actualQueue.size >= 50) return
         
         if (!bypassValidation) {
             if (!isSongValidForQueuing(song)) return
@@ -470,7 +471,7 @@ class MusicViewModel @Inject constructor(
                 }
             }
             // Check against existing queue
-            if (playerState.value.queue.any { getTitleKey(it.artist, it.title) == candidateKey }) {
+            if (actualQueue.any { getTitleKey(it.artist, it.title) == candidateKey }) {
                 Log.d("Qwali4", "Queue Filter: Skipping duplicate in queue: ${song.title}")
                 return
             }
@@ -1431,10 +1432,10 @@ class MusicViewModel @Inject constructor(
             val t0 = System.currentTimeMillis()
             Log.d("TIMING", "START: $url")
             try {
-                val videoId = extractVideoId(url)
+                val extractedId = extractVideoId(url)
                 
                 // 1. Check Cache
-                pipedVideoCache[videoId]?.let {
+                pipedVideoCache[extractedId]?.let {
                     Log.d("TIMING", "CACHE HIT: ${System.currentTimeMillis() - t0}ms")
                     callback(it)
                     return@launch
@@ -1448,14 +1449,15 @@ class MusicViewModel @Inject constructor(
                 }
                 Log.d("TIMING", "AFTER yt-dlp: ${System.currentTimeMillis() - t0}ms")
 
-                if (videoInfo != null && videoInfo.id != null) {
+                val songId = videoInfo?.id
+                if (songId != null) {
                     val song = Song(
-                        id = videoInfo.id!!,
+                        id = songId,
                         title = videoInfo.title ?: "Unknown",
                         artist = videoInfo.uploader ?: "Unknown Artist",
                         album = "YouTube",
                         duration = videoInfo.duration.toLong() * 1000L,
-                        thumbnailUrl = "https://img.youtube.com/vi/${videoInfo.id}/hqdefault.jpg",
+                        thumbnailUrl = "https://img.youtube.com/vi/$songId/hqdefault.jpg",
                         streamUrl = videoInfo.url
                     )
                     Log.d("TIMING", "SONG CREATED: ${System.currentTimeMillis() - t0}ms")

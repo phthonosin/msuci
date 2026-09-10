@@ -77,9 +77,10 @@ fun MainScreen(
         bottomBar = {
             if (currentRoute != "player") {
                 Column(modifier = Modifier.windowInsetsPadding(WindowInsets.navigationBars)) {
-                    if (playerState.currentSong != null) {
+                    val currentSong = playerState.currentSong
+                    if (currentSong != null) {
                         MiniPlayer(
-                            song = playerState.currentSong!!,
+                            song = currentSong,
                             albumCoverUrl = albumCoverUrl,
                             isPlaying = playerState.isPlaying,
                             progress = playerState.progress,

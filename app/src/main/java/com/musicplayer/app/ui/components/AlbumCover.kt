@@ -36,7 +36,7 @@ fun ModernAsyncImage(
     // Auto-upgrade YouTube thumbnails to maxres if possible
     val improvedModel = remember(model) {
         if (modelStr.contains("ytimg.com") && !modelStr.contains("maxresdefault")) {
-            val videoId = Regex("vi/([^/]+)/").find(modelStr)?.groupValues?.get(1)
+            val videoId = Regex("vi/([^/]+)/").find(modelStr)?.groupValues?.getOrNull(1)
             if (videoId != null) "https://i.ytimg.com/vi/$videoId/maxresdefault.jpg" else model
         } else {
             model
@@ -54,7 +54,7 @@ fun ModernAsyncImage(
                 onError = { _, _ ->
                     // If maxres fails, fallback to hqdefault (which is letterboxed, but reliable)
                     if (currentModelStr.contains("maxresdefault")) {
-                        val videoId = Regex("vi/([^/]+)/").find(currentModelStr)?.groupValues?.get(1)
+                        val videoId = Regex("vi/([^/]+)/").find(currentModelStr)?.groupValues?.getOrNull(1)
                         if (videoId != null) {
                             currentModel = "https://i.ytimg.com/vi/$videoId/hqdefault.jpg"
                         }
