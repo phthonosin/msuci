@@ -18,9 +18,14 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.PlaylistAdd
 import androidx.compose.material.icons.automirrored.filled.PlaylistPlay
 import androidx.compose.material.icons.filled.*
+import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.outlined.Download
+import androidx.compose.material.icons.outlined.FavoriteBorder
+import androidx.compose.material.icons.outlined.SelectAll
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Shuffle
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -342,7 +347,8 @@ fun PlaylistScreen(
                         .fillMaxWidth()
                         .height(64.dp),
                     shape = RoundedCornerShape(32.dp),
-                    color = dustyRose, 
+                    color = dustyRose,
+                    border = BorderStroke(1.dp, Color.Black.copy(alpha = 0.25f)),
                     tonalElevation = 12.dp
                 ) {
                     Row(
@@ -352,15 +358,17 @@ fun PlaylistScreen(
                         horizontalArrangement = Arrangement.SpaceEvenly,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
+                        // Play Next button (replaces Close)
                         IconButton(onClick = {
+                            selectedSongs.forEach { musicViewModel.playNext(it) }
                             isSelectionMode = false
                             selectedSongs = emptySet()
                         }) {
                             Icon(
-                                imageVector = Icons.Default.Close, 
-                                contentDescription = "Cancel", 
+                                imageVector = Icons.Default.ChevronRight,
+                                contentDescription = "Play Next",
                                 tint = Color.Black,
-                                modifier = Modifier.size(24.dp)
+                                modifier = Modifier.size(28.dp)
                             )
                         }
                         IconButton(onClick = {
@@ -372,8 +380,8 @@ fun PlaylistScreen(
                             }
                         }) {
                             Icon(
-                                imageVector = Icons.Default.SelectAll, 
-                                contentDescription = "Select All", 
+                                imageVector = Icons.Outlined.SelectAll,
+                                contentDescription = "Select All",
                                 tint = Color.Black,
                                 modifier = Modifier.size(24.dp)
                             )
@@ -384,8 +392,8 @@ fun PlaylistScreen(
                             selectedSongs = emptySet()
                         }) {
                             Icon(
-                                imageVector = Icons.Default.Favorite, 
-                                contentDescription = "Favorite", 
+                                imageVector = Icons.Outlined.FavoriteBorder,
+                                contentDescription = "Favorite",
                                 tint = Color.Black,
                                 modifier = Modifier.size(26.dp)
                             )
@@ -394,8 +402,8 @@ fun PlaylistScreen(
                             showPlaylistDialog = true
                         }) {
                             Icon(
-                                imageVector = Icons.AutoMirrored.Filled.PlaylistAdd, 
-                                contentDescription = "Add to Playlist", 
+                                imageVector = Icons.AutoMirrored.Filled.PlaylistAdd,
+                                contentDescription = "Add to Playlist",
                                 tint = Color.Black,
                                 modifier = Modifier.size(26.dp)
                             )
@@ -408,8 +416,8 @@ fun PlaylistScreen(
                             }
                         ) {
                             Icon(
-                                imageVector = Icons.AutoMirrored.Filled.PlaylistPlay, 
-                                contentDescription = "Add to Queue", 
+                                imageVector = Icons.AutoMirrored.Filled.PlaylistPlay,
+                                contentDescription = "Add to Queue",
                                 tint = Color.Black,
                                 modifier = Modifier.size(26.dp)
                             )
@@ -420,8 +428,8 @@ fun PlaylistScreen(
                             selectedSongs = emptySet()
                         }) {
                             Icon(
-                                imageVector = Icons.Default.Download, 
-                                contentDescription = "Download", 
+                                imageVector = Icons.Outlined.Download,
+                                contentDescription = "Download",
                                 tint = Color.Black,
                                 modifier = Modifier.size(26.dp)
                             )
@@ -435,8 +443,8 @@ fun PlaylistScreen(
                             }
                         ) {
                             Icon(
-                                imageVector = Icons.Default.Delete, 
-                                contentDescription = "Remove", 
+                                imageVector = Icons.Outlined.Delete,
+                                contentDescription = "Remove",
                                 tint = Color.Black,
                                 modifier = Modifier.size(24.dp)
                             )

@@ -58,6 +58,9 @@ class MusicPlayer @Inject constructor(
 
     private val streamUrlCache = mutableMapOf<String, String>()
 
+    // Track songs added via "Play Next" with their resolved URLs so they survive queue-clearing operations
+    private val playNextItems = mutableListOf<Pair<Song, String>>()
+
     init {
         initializeController()
     }
@@ -105,6 +108,11 @@ class MusicPlayer @Inject constructor(
 
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
             isManuallyLoading = false
+            // Remove played song from play-next tracking
+            mediaItem?.let { item ->
+                val id = mediaId(item)
+                playNextItems.removeAll { it.first.id == id }
+            }
             updateStateFromController()
             mediaController?.volume = 1f
         }
@@ -202,6 +210,10 @@ class MusicPlayer @Inject constructor(
             it.clearMediaItems()
         }
         _playerState.update { it.copy(isPlaying = false, currentSong = null, progress = 0L, isLoading = false) }
+    }
+
+    fun clearPlayNext() {
+        playNextItems.clear()
     }
 
     fun setLoading(isLoading: Boolean) {
@@ -344,7 +356,20 @@ class MusicPlayer @Inject constructor(
 
         mediaController?.let { controller ->
             val mediaItem = createMediaItem(song, url)
+            
+            // Save play-next MediaItems from our tracked list (independent of controller state)
+            val savedPlayNextMediaItems = playNextItems.map { (pnSong, pnUrl) ->
+                createMediaItem(pnSong, pnUrl)
+            }
+            
+            // Set the new song (clears entire queue)
             controller.setMediaItem(mediaItem)
+            
+            // Re-insert play-next items right after the new song
+            for ((idx, pnItem) in savedPlayNextMediaItems.withIndex()) {
+                controller.addMediaItem(1 + idx, pnItem)
+            }
+            
             controller.prepare()
             controller.play()
             controller.volume = 1f
@@ -411,6 +436,9 @@ class MusicPlayer @Inject constructor(
                 val mediaItem = createMediaItem(song, url)
                 val insertIndex = if (controller.mediaItemCount == 0) 0 else controller.currentMediaItemIndex + 1
                 controller.addMediaItem(insertIndex, mediaItem)
+                // Track this as a play-next item with full song data + URL
+                playNextItems.removeAll { it.first.id == song.id }
+                playNextItems.add(song to url)
                 if (controller.playbackState == Player.STATE_ENDED || controller.playbackState == Player.STATE_IDLE) {
                     controller.seekToDefaultPosition(insertIndex)
                     controller.prepare()

@@ -47,6 +47,20 @@ class SearchViewModel @Inject constructor(
                 // Use a flow to get raw results immediately, then enriched ones
                 searchRepository.searchSongsFlow(query).collect { results ->
                     _searchResults.value = results
+                    
+                    if (results.isNotEmpty()) {
+                        val topSong = results.first()
+                        val trimmedQuery = query.trim()
+                        // Automatically save query to search history even if song is not played
+                        searchHistoryDao.addSearchQuery(
+                            SearchHistoryEntity(
+                                query = trimmedQuery,
+                                thumbnailUrl = topSong.thumbnailUrl
+                            )
+                        )
+                        // Save top song to recent search songs
+                        songRepository.addRecentSearchSong(topSong)
+                    }
                 }
             } catch (e: Exception) {
                 e.printStackTrace()
