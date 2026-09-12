@@ -57,6 +57,12 @@ class MusicViewModel @Inject constructor(
         private val METADATA_CLEAN_REGEX = Regex("""(?i)\(\s*official.*?\s*\)|\[\s*official.*?\s*\]|\(\s*video.*?\s*\)|\[\s*video.*?\s*\]|\(\s*lyrics.*?\s*\)|\[\s*lyrics.*?\s*\]|\(\s*audio.*?\s*\)|\[\s*audio.*?\s*\]|\(\s*hd.*?\s*\)|\[\s*hd.*?\s*\]|\(\s*4k.*?\s*\)|\[\s*4k.*?\s*\]|official|video|music|lyrics|audio|hd|4k|ft\..+|feat\..+""")
         private val WHITESPACE_REGEX = Regex("""\s+""")
         
+        private val GENERIC_TAGS = setOf(
+            "pop", "rock", "dance", "english", "music", "songs", "soundtrack", "ost",
+            "all", "favorite", "favourites", "male vocalists", "female vocalists",
+            "awesome", "love", "beautiful", "chill", "spotify", "top", "hits", "seen live"
+        )
+
         private val verificationClient = okhttp3.OkHttpClient.Builder()
             .connectTimeout(1500, java.util.concurrent.TimeUnit.MILLISECONDS)
             .readTimeout(1500, java.util.concurrent.TimeUnit.MILLISECONDS)
@@ -231,6 +237,45 @@ class MusicViewModel @Inject constructor(
         return cleaned.replace(Regex("[^a-z0-9\\s]"), "")
             .trim()
             .replace(WHITESPACE_REGEX, " ")
+    }
+
+    private fun getTagWeight(tagName: String): Double {
+        val clean = tagName.lowercase().trim()
+        return if (clean in GENERIC_TAGS) 0.15 else 1.0
+    }
+
+    private fun computeWeightedTagSimilarity(
+        candidateTags: Set<String>, 
+        seedTags: Set<String>
+    ): Double {
+        if (candidateTags.isEmpty() || seedTags.isEmpty()) return 0.0
+        val common = candidateTags.intersect(seedTags)
+        if (common.isEmpty()) return 0.0
+        
+        val commonWeightSum = common.sumOf { getTagWeight(it) }
+        val candidateNorm = Math.sqrt(candidateTags.sumOf { val w = getTagWeight(it); w * w })
+        val seedNorm = Math.sqrt(seedTags.sumOf { val w = getTagWeight(it); w * w })
+        
+        if (candidateNorm == 0.0 || seedNorm == 0.0) return 0.0
+        return commonWeightSum / (candidateNorm * seedNorm)
+    }
+
+    private fun computeArtistCooldownPenalty(candidateArtist: String, seedArtist: String): Double {
+        val cleanCandidate = candidateArtist.lowercase().trim()
+        val cleanSeed = seedArtist.lowercase().trim()
+        
+        if (cleanCandidate == cleanSeed) {
+            return 0.45 // Same artist as seed track gets a repetition penalty
+        }
+        
+        val recentArtists = playedSongHistory.take(10).map { it.artist.lowercase().trim() }
+        val matches = recentArtists.count { it == cleanCandidate }
+        
+        return when {
+            matches >= 2 -> 0.3  // Played multiple times recently -> heavy penalty
+            matches == 1 -> 0.6  // Played once recently -> moderate penalty
+            else -> 1.0          // Fresh artist
+        }
     }
 
     private fun isSongValidForQueuing(song: Song): Boolean {
@@ -626,89 +671,154 @@ class MusicViewModel @Inject constructor(
             }
 
             val currentQueueIds = playerState.value.queue.map { it.id }.toSet()
-            val recentPlayedIds = playedSongHistory.map { it.id }.take(20).toSet()
-            
-            // For fuzzy duplicate checking: create a set of "Artist - Title" strings already in queue
-            val existingSongKeys = playerState.value.queue.map { 
-                getTitleKey(it.artist, it.title)
-            }.toMutableSet()
-            
-            // Add currently playing seed song to the "do not repeat" set
+            val recentPlayedIds = playedSongHistory.map { it.id }.take(30).toSet()
+            val existingSongKeys = playerState.value.queue.map { getTitleKey(it.artist, it.title) }.toMutableSet()
             existingSongKeys.add(getTitleKey(seedSong.artist, seedSong.title))
 
-            fun filterValidCandidates(inputSongs: List<Song>): List<Song> {
-                return inputSongs.filter { 
-                    it.id != seedSong.id && 
-                    !currentQueueIds.contains(it.id) && 
-                    !recentPlayedIds.contains(it.id) &&
-                    !failedSongIds.contains(it.id) &&
-                    isSongValidForQueuing(it)
-                }.map { song ->
-                    val (artist, title) = extractArtistAndTitle(song.artist, song.title)
-                    song.copy(artist = artist, title = title)
-                }.filter { song ->
-                    val key = getTitleKey(song.artist, song.title)
-                    if (existingSongKeys.contains(key)) {
-                        Log.d("Qwali4", "Duplicate Filter: Skipping variant of ${song.title} (Key: $key)")
-                        false
+            // Rule 5: Widen candidate pool across multiple sources before ranking
+            val rawCandidatePool = mutableListOf<Pair<Song, Int>>()
+
+            // TIER 1: Last.fm Similar Tracks (Direct Hits)
+            val similar = metadataRepository.getSimilarTracks(realArtist, realTitle)
+            val tier1Raw = searchLastFmTracks(similar.take(15).map { it.name to it.artist.name }, detectedLanguage)
+            tier1Raw.forEach { rawCandidatePool.add(it to 1) }
+            Log.d("Qwali4", "Tier 1 (Similar Tracks) raw count: ${tier1Raw.size}")
+
+            // TIER 2: Language-based Discovery (Personalized)
+            if (detectedLanguage != null) {
+                try {
+                    val langQuery = "songs like $realTitle $realArtist $detectedLanguage lyrics"
+                    val results = YoutubeDlUtil.search(getApplication(), langQuery)
+                    results.filter { it.id != seedSong.id && isSongValidForQueuing(it) }.take(10)
+                        .forEach { rawCandidatePool.add(it to 2) }
+                } catch (e: Exception) {
+                    Log.w("Qwali4", "Tier 2 (Language Discovery) failed", e)
+                }
+            }
+
+            // TIER 3: Similar Artists (Expansion)
+            try {
+                val similarArtists = metadataRepository.getSimilarArtists(realArtist)
+                val artistTracks = similarArtists.take(5).flatMap { artist ->
+                    try {
+                        val searchQuery = if (detectedLanguage != null) "${artist.name} songs $detectedLanguage lyrics" else "top songs by ${artist.name} lyrics"
+                        val results = YoutubeDlUtil.search(getApplication(), searchQuery)
+                        results.filter { isSongValidForQueuing(it) }.shuffled().take(3)
+                    } catch (e: Exception) { emptyList() }
+                }
+                artistTracks.forEach { rawCandidatePool.add(it to 3) }
+            } catch (e: Exception) {}
+
+            // TIER 4: Genre/Tag Discovery (Broad context)
+            if (rawCandidatePool.size < 15) {
+                try {
+                    val topTag = artistTags.firstOrNull { it.name.lowercase() != detectedLanguage }?.name ?: detectedLanguage ?: "pop"
+                    val tagTracks = metadataRepository.getTopTracksByTag(topTag)
+                    val tagFound = searchLastFmTracks(tagTracks.take(10).map { it.name to it.artist.name }, detectedLanguage)
+                    tagFound.forEach { rawCandidatePool.add(it to 4) }
+                } catch (e: Exception) {}
+            }
+
+            // Rule 4: Decay / Cooldown & Duplicate Filtering
+            val validCandidates = rawCandidatePool.filter { (song, _) ->
+                song.id != seedSong.id &&
+                !currentQueueIds.contains(song.id) &&
+                !recentPlayedIds.contains(song.id) &&
+                !failedSongIds.contains(song.id) &&
+                isSongValidForQueuing(song)
+            }.map { (song, tier) ->
+                val (artist, title) = extractArtistAndTitle(song.artist, song.title)
+                song.copy(artist = artist, title = title) to tier
+            }.filter { (song, _) ->
+                val key = getTitleKey(song.artist, song.title)
+                if (existingSongKeys.contains(key)) {
+                    false
+                } else {
+                    existingSongKeys.add(key)
+                    true
+                }
+            }
+
+            Log.d("Qwali4", "Widen candidate pool size after filtering: ${validCandidates.size}")
+
+            // Rule 1 & Rule 3: TF-IDF Tag Weighting + Blended Signals + Exploration Jitter
+            val seedTags = (trackTagsList + artistTagsList).toSet()
+            val rng = java.util.Random()
+
+            data class CandidateScore(
+                val song: Song,
+                val tier: Int,
+                val totalScore: Double,
+                val artist: String
+            )
+
+            val scoredCandidates = validCandidates.map { (song, tier) ->
+                val baseTierScore = when (tier) {
+                    1 -> 0.90
+                    2 -> 0.75
+                    3 -> 0.65
+                    else -> 0.50
+                }
+
+                val candidateTags = try {
+                    metadataRepository.getArtistTopTags(song.artist).map { it.name.lowercase() }.toSet()
+                } catch (e: Exception) { emptySet() }
+
+                val tagSimilarity = computeWeightedTagSimilarity(candidateTags, seedTags)
+                val cooldownMultiplier = computeArtistCooldownPenalty(song.artist, realArtist)
+                val explorationJitter = if (rng.nextDouble() < 0.20) rng.nextDouble() * 0.15 else 0.0
+
+                val blendedScore = (0.50 * baseTierScore + 0.35 * tagSimilarity + explorationJitter) * cooldownMultiplier
+                CandidateScore(song, tier, blendedScore, song.artist)
+            }.sortedByDescending { it.totalScore }
+
+            // Rule 2: Maximal Marginal Relevance (MMR) Selection for Diversity
+            val selectedSongs = mutableListOf<Song>()
+            val remainingCandidates = scoredCandidates.toMutableList()
+            val lambda = 0.65 // Balance parameter: 0.65 relevance, 0.35 diversity
+
+            while (selectedSongs.size < 10 && remainingCandidates.isNotEmpty()) {
+                if (selectedSongs.isEmpty()) {
+                    val best = remainingCandidates.removeAt(0)
+                    selectedSongs.add(best.song)
+                } else {
+                    var bestMMRIndex = -1
+                    var bestMMRScore = -Double.MAX_VALUE
+
+                    for (i in remainingCandidates.indices) {
+                        val cand = remainingCandidates[i]
+                        val relevance = cand.totalScore
+
+                        val maxSimToSelected = selectedSongs.maxOf { selected ->
+                            if (selected.artist.equals(cand.artist, ignoreCase = true)) {
+                                1.0
+                            } else {
+                                0.3
+                            }
+                        }
+
+                        val mmrScore = lambda * relevance - (1.0 - lambda) * maxSimToSelected
+                        if (mmrScore > bestMMRScore) {
+                            bestMMRScore = mmrScore
+                            bestMMRIndex = i
+                        }
+                    }
+
+                    if (bestMMRIndex != -1) {
+                        val picked = remainingCandidates.removeAt(bestMMRIndex)
+                        selectedSongs.add(picked.song)
                     } else {
-                        existingSongKeys.add(key)
-                        true
+                        break
                     }
                 }
             }
 
-            // TIER 1: Last.fm Similar Tracks (Direct Hits - Highest Priority)
-            val similar = metadataRepository.getSimilarTracks(realArtist, realTitle)
-            val tier1Raw = searchLastFmTracks(similar.take(10).map { it.name to it.artist.name }, detectedLanguage)
-            val validTier1 = filterValidCandidates(tier1Raw)
-            Log.d("Qwali4", "Tier 1 (Similar Tracks) found: ${validTier1.size} valid candidates out of ${tier1Raw.size}")
+            Log.d("Qwali4", "MMR selection completed: picked ${selectedSongs.size} diverse songs")
 
-            // Immediately queue Tier 1 tracks so they are available right away!
-            for (song in validTier1) {
+            for (song in selectedSongs) {
                 loadAndQueueNext(song)
                 delay(300)
             }
-
-            // TIER 2 & 3: Only launch expansion if Tier 1 found fewer than 5 valid songs!
-            if (validTier1.size < 5) {
-                Log.d("Qwali4", "Tier 1 candidates low (${validTier1.size}), launching Tier 2 & 3 expansions")
-                val secondaryCandidates = mutableListOf<Song>()
-
-                // TIER 2: Language-based Discovery (Personalized)
-                if (detectedLanguage != null) {
-                    try {
-                        val langQuery = "songs like $realTitle $realArtist $detectedLanguage lyrics"
-                        val results = YoutubeDlUtil.search(getApplication(), langQuery)
-                        secondaryCandidates.addAll(results.filter { it.id != seedSong.id && isSongValidForQueuing(it) }.take(10))
-                    } catch (e: Exception) {
-                        Log.w("Qwali4", "Tier 2 (Language Discovery) failed", e)
-                    }
-                }
-
-                // TIER 3: Similar Artists (Expansion)
-                if (secondaryCandidates.size < 5) {
-                    try {
-                        val similarArtists = metadataRepository.getSimilarArtists(realArtist)
-                        val artistTracks = similarArtists.take(5).flatMap { artist ->
-                            try {
-                                val searchQuery = if (detectedLanguage != null) "${artist.name} songs $detectedLanguage lyrics" else "top songs by ${artist.name} lyrics"
-                                val results = YoutubeDlUtil.search(getApplication(), searchQuery)
-                                results.filter { isSongValidForQueuing(it) }.shuffled().take(3)
-                            } catch (e: Exception) { emptyList() }
-                        }
-                        secondaryCandidates.addAll(artistTracks)
-                    } catch (e: Exception) {}
-                }
-
-                val validSecondary = filterValidCandidates(secondaryCandidates)
-                for (song in validSecondary.shuffled().take(10 - validTier1.size)) {
-                    loadAndQueueNext(song)
-                    delay(300)
-                }
-            }
-
-            Log.d("Qwali4", "Discovery completed for ${seedSong.title}")
         } catch (e: Exception) {
             Log.e("Qwali4", "Deep discovery failed completely", e)
         }
