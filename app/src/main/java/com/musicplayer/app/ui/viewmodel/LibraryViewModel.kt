@@ -82,7 +82,9 @@ class LibraryViewModel @Inject constructor(
     val activeInstaPlaylist: StateFlow<InstaPlaylistProgress?> = _activeInstaPlaylist.asStateFlow()
 
     init {
-        observeDownloads()
+        // The activeDownloads list is not rendered by any screen; observing the
+        // global WorkManager queue here just burned DB queries and main-thread work
+        // on every download progress tick. Insta-playlist progress is still live.
         observeInstaPlaylist()
     }
 
@@ -104,41 +106,6 @@ class LibraryViewModel @Inject constructor(
                 } else {
                     _activeInstaPlaylist.value = null
                 }
-            }
-            .launchIn(viewModelScope)
-    }
-
-    private fun observeDownloads() {
-        WorkManager.getInstance(getApplication())
-            .getWorkInfosByTagLiveData("download_task")
-            .asFlow()
-            .onEach { workInfos ->
-                val tasks = mutableListOf<DownloadTask>()
-                for (info in workInfos) {
-                    if (info.state == WorkInfo.State.RUNNING || info.state == WorkInfo.State.ENQUEUED) {
-                        val songId = info.tags.firstOrNull { it.startsWith("id_") }?.removePrefix("id_")
-                        if (songId != null) {
-                            viewModelScope.launch {
-                                val song = songRepository.getSongById(songId)
-                                if (song != null) {
-                                    val progress = info.progress.getFloat("progress", 0f)
-                                    val newTask = DownloadTask(song, progress)
-                                    
-                                    _activeDownloads.update { current ->
-                                        val filtered = current.filter { it.song.id != songId }
-                                        (filtered + newTask).sortedBy { it.song.title }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                val activeIds = workInfos
-                    .filter { it.state == WorkInfo.State.RUNNING || it.state == WorkInfo.State.ENQUEUED }
-                    .mapNotNull { info -> info.tags.firstOrNull { it.startsWith("id_") }?.removePrefix("id_") }
-                    .toSet()
-                
-                _activeDownloads.update { it.filter { task -> activeIds.contains(task.song.id) } }
             }
             .launchIn(viewModelScope)
     }

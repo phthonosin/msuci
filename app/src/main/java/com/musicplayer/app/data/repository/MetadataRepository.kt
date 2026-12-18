@@ -14,6 +14,7 @@ import java.net.URLEncoder
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import android.util.Log
 import android.util.LruCache
@@ -32,6 +33,9 @@ class MetadataRepository @Inject constructor(
     // In-memory cache to prevent redundant network calls during the same session
     private val coverCache = LruCache<String, String>(100)
     private val artistCache = LruCache<String, String>(50)
+    private val tagCache = LruCache<String, Set<String>>(200)
+    private val relatedArtistCache = LruCache<String, List<String>>(100)
+    private val trackGenreCache = LruCache<String, Set<String>>(200)
 
     suspend fun getTrackInfo(artist: String, track: String) = 
         lastFmApi.getTrackInfo(artist, track, lastFmApiKey)
@@ -103,6 +107,132 @@ class MetadataRepository @Inject constructor(
             Log.w("MetadataRepo", "getTopTracksByTag FAILED for '$tag'", e)
             emptyList()
         }
+    }
+
+    /**
+     * Artist tags for similarity scoring. Last.fm's tag endpoints are Pro-gated now, so this
+     * reads MusicBrainz's community tags (free, no key, strong coverage for Indian artists
+     * too: "bollywood", "filmi", "indian pop", "gaana", ...).
+     */
+    suspend fun getArtistTags(artist: String): Set<String> = withContext(Dispatchers.IO) {
+        val key = artist.lowercase().trim()
+        if (key.isBlank()) return@withContext emptySet()
+        tagCache.get(key)?.let { return@withContext it }
+
+        val tags = mutableSetOf<String>()
+        try {
+            // Quoted artist match first; names with punctuation ("A.R. Rahman") miss the
+            // quoted Lucene match, so fall back to an unquoted query.
+            var first: JSONObject? = fetchMusicBrainzArtist("artist:\"$artist\"")
+            if (first?.optJSONArray("tags") == null) {
+                delay(1100) // MusicBrainz allows ~1 request/second
+                first = fetchMusicBrainzArtist("artist:$artist")
+            }
+            val tagArray = first?.optJSONArray("tags")
+            if (tagArray != null) {
+                for (i in 0 until tagArray.length()) {
+                    val name = tagArray.optJSONObject(i)?.optString("name").orEmpty().lowercase()
+                    if (name.isNotBlank()) tags.add(name)
+                }
+            }
+            first?.optString("country")?.takeIf { it.isNotBlank() }?.let { tags.add(it.lowercase()) }
+            first?.optString("type")?.takeIf { it.isNotBlank() }?.let { tags.add(it.lowercase()) }
+        } catch (e: Exception) {
+            Log.w("MetadataRepo", "MusicBrainz tags failed for '$artist': ${e.message}")
+        }
+
+        tagCache.put(key, tags)
+        tags
+    }
+
+    private suspend fun fetchMusicBrainzArtist(query: String): JSONObject? = withContext(Dispatchers.IO) {
+        val encoded = URLEncoder.encode(query, "UTF-8")
+        val request = Request.Builder()
+            .url("https://musicbrainz.org/ws/2/artist/?query=$encoded&fmt=json&limit=1")
+            .header("User-Agent", "Msuci/1.0 ( musicplayer@example.com )")
+            .header("Accept", "application/json")
+            .build()
+        okHttpClient.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) null
+            else runCatching { JSONObject(response.body?.string().orEmpty()).optJSONArray("artists")?.optJSONObject(0) }.getOrNull()
+        }
+    }
+
+    /**
+     * Related artists from Deezer's public API (no key required). This replaces Last.fm's
+     * similar-artist graph and is the "connection" signal that keeps the queue on-vibe.
+     */
+    suspend fun getRelatedArtists(artist: String): List<String> = withContext(Dispatchers.IO) {
+        val key = artist.lowercase().trim()
+        if (key.isBlank()) return@withContext emptyList()
+        relatedArtistCache.get(key)?.let { return@withContext it }
+
+        val result = mutableListOf<String>()
+        try {
+            val searchUrl = "https://api.deezer.com/search/artist?q=" +
+                URLEncoder.encode(artist, "UTF-8") + "&limit=1"
+            val artistId = httpGetJson(searchUrl)
+                ?.optJSONArray("data")?.optJSONObject(0)?.optLong("id") ?: 0L
+
+            if (artistId > 0L) {
+                val related = httpGetJson("https://api.deezer.com/artist/$artistId/related?limit=12")
+                val data = related?.optJSONArray("data")
+                if (data != null) {
+                    for (i in 0 until data.length()) {
+                        data.optJSONObject(i)?.optString("name")
+                            ?.takeIf { it.isNotBlank() }
+                            ?.let { result.add(it) }
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            Log.w("MetadataRepo", "Deezer related artists failed for '$artist': ${e.message}")
+        }
+
+        relatedArtistCache.put(key, result)
+        result
+    }
+
+    /**
+     * Genre tags for a specific track (iTunes catalog). Used to tag the seed song, so the
+     * tag vector has something concrete to compare candidates against.
+     */
+    suspend fun getTrackGenreTags(artist: String, title: String): Set<String> = withContext(Dispatchers.IO) {
+        val key = "$artist-$title".lowercase()
+        trackGenreCache.get(key)?.let { return@withContext it }
+
+        val tags = mutableSetOf<String>()
+        try {
+            val term = URLEncoder.encode("$artist $title", "UTF-8")
+            val body = httpGetRaw("https://itunes.apple.com/search?term=$term&media=music&entity=song&limit=3")
+            val results = JSONObject(body).optJSONArray("results")
+            if (results != null) {
+                for (i in 0 until results.length()) {
+                    val genre = results.optJSONObject(i)?.optString("primaryGenreName").orEmpty()
+                    if (genre.isNotBlank()) tags.add(genre.lowercase())
+                }
+            }
+        } catch (e: Exception) {
+            Log.w("MetadataRepo", "iTunes genre failed for '$artist - $title': ${e.message}")
+        }
+
+        trackGenreCache.put(key, tags)
+        tags
+    }
+
+    private fun httpGetRaw(url: String): String {
+        val request = Request.Builder()
+            .url(url)
+            .header("User-Agent", "Msuci/1.0")
+            .build()
+        return okHttpClient.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) "" else response.body?.string().orEmpty()
+        }
+    }
+
+    private fun httpGetJson(url: String): JSONObject? {
+        val body = httpGetRaw(url)
+        return if (body.isBlank()) null else runCatching { JSONObject(body) }.getOrNull()
     }
 
     /**
@@ -184,8 +314,43 @@ class MetadataRepository @Inject constructor(
     }
 
     suspend fun getArtistImage(artist: String): String? = withContext(Dispatchers.IO) {
-        val cacheKey = artist.lowercase()
+        val cacheKey = artist.lowercase().trim()
+        if (cacheKey.isBlank()) return@withContext null
         artistCache.get(cacheKey)?.let { return@withContext it }
+
+        // Deezer artist artwork (free, no key). Last.fm/Genius are Pro/403-gated now, so
+        // try Deezer first and only fall back to them when it has no match.
+        val deezerImg = try {
+            val url = "https://api.deezer.com/search/artist?q=" +
+                URLEncoder.encode(artist, "UTF-8") + "&limit=5"
+            val data = httpGetJson(url)?.optJSONArray("data")
+            var chosen: JSONObject? = null
+            if (data != null) {
+                for (i in 0 until data.length()) {
+                    val item = data.optJSONObject(i) ?: continue
+                    if (item.optString("name").equals(artist, ignoreCase = true)) {
+                        chosen = item
+                        break
+                    }
+                }
+                if (chosen == null && data.length() > 0) {
+                    val first = data.optJSONObject(0)
+                    val firstLower = first?.optString("name").orEmpty().lowercase()
+                    val artistLower = artist.lowercase()
+                    if (firstLower.isNotBlank() &&
+                        (firstLower.contains(artistLower) || artistLower.contains(firstLower))) {
+                        chosen = first
+                    }
+                }
+            }
+            chosen?.optString("picture_big")?.takeIf { it.isNotBlank() && isRealImage(it) }
+                ?: chosen?.optString("picture_medium")?.takeIf { it.isNotBlank() && isRealImage(it) }
+        } catch (e: Exception) { null }
+
+        if (!deezerImg.isNullOrBlank()) {
+            artistCache.put(cacheKey, deezerImg)
+            return@withContext deezerImg
+        }
 
         val lastFmJob = async {
             try {

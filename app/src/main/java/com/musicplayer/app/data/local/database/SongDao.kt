@@ -6,13 +6,13 @@ import kotlinx.coroutines.flow.Flow
 
 @Dao
 interface SongDao {
-    @Query("SELECT * FROM songs")
+    @Query("SELECT * FROM songs ORDER BY rowid DESC")
     fun getAllSongs(): Flow<List<SongEntity>>
 
-    @Query("SELECT * FROM songs WHERE isDownloaded = 1")
+    @Query("SELECT * FROM songs WHERE isDownloaded = 1 ORDER BY rowid DESC")
     fun getDownloadedSongs(): Flow<List<SongEntity>>
 
-    @Query("SELECT * FROM songs WHERE isDownloaded = 1")
+    @Query("SELECT * FROM songs WHERE isDownloaded = 1 ORDER BY rowid DESC")
     suspend fun getDownloadedSongsSync(): List<SongEntity>
 
     @Query("SELECT * FROM songs WHERE id = :id")

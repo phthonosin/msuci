@@ -17,6 +17,7 @@ import com.musicplayer.app.data.remote.api.YoutubeApi
 import com.musicplayer.app.data.repository.LyricsRepository
 import com.musicplayer.app.data.repository.MetadataRepository
 import com.musicplayer.app.data.repository.PlaylistRepository
+import com.musicplayer.app.data.repository.SongRepository
 import com.musicplayer.app.util.YoutubeDlUtil
 import com.musicplayer.app.util.LyricsParser
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -35,6 +36,7 @@ class PlayerViewModel @Inject constructor(
     application: Application,
     val exoPlayer: ExoPlayer,
     private val playlistRepository: PlaylistRepository,
+    private val songRepository: SongRepository,
     private val lyricsRepository: LyricsRepository,
     private val metadataRepository: MetadataRepository,
     private val youtubeApi: YoutubeApi
@@ -267,6 +269,9 @@ class PlayerViewModel @Inject constructor(
                 playlistRepository.removeSongFromPlaylist(song.id, favoritesPlaylistId)
                 _isFavorite.value = false
             } else {
+                // Ensure the song row exists before linking it so the favorites hook
+                // can queue the download (PlaylistSongCrossRef has a FK to songs).
+                songRepository.insertSong(song)
                 playlistRepository.addSongToPlaylist(song.id, favoritesPlaylistId)
                 _isFavorite.value = true
             }

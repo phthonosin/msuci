@@ -26,6 +26,7 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.musicplayer.app.ui.components.MiniPlayer
+import com.musicplayer.app.ui.components.MiniPlayerProgress
 import com.musicplayer.app.ui.components.MusicBottomBar
 import com.musicplayer.app.ui.screens.*
 import com.musicplayer.app.ui.theme.MusicPlayerTheme
@@ -66,7 +67,8 @@ fun MainScreen(
 ) {
     val navController = rememberNavController()
     val isGlassMode by appViewModel.isGlassMode.collectAsState()
-    val playerState by musicViewModel.playerState.collectAsState()
+    // Progress-free state: avoids recomposing the whole shell 10x/sec while playing.
+    val playerUiState by musicViewModel.playerUiState.collectAsState()
     val albumCoverUrl by musicViewModel.albumCoverUrl.collectAsState()
     val navBackStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = navBackStackEntry?.destination?.route
@@ -77,17 +79,10 @@ fun MainScreen(
         bottomBar = {
             if (currentRoute != "player") {
                 Column(modifier = Modifier.windowInsetsPadding(WindowInsets.navigationBars)) {
-                    val currentSong = playerState.currentSong
-                    if (currentSong != null) {
-                        MiniPlayer(
-                            song = currentSong,
+                    if (playerUiState.currentSong != null) {
+                        MiniPlayerHost(
+                            musicViewModel = musicViewModel,
                             albumCoverUrl = albumCoverUrl,
-                            isPlaying = playerState.isPlaying,
-                            progress = playerState.progress,
-                            duration = playerState.duration,
-                            onPlayPauseClick = { musicViewModel.togglePlayPause() },
-                            onNextClick = { musicViewModel.skipNext() },
-                            onPreviousClick = { musicViewModel.skipPrevious() },
                             onClick = { navController.navigate("player") }
                         )
                     }
@@ -190,4 +185,28 @@ fun MainScreen(
             }
         }
     }
+}
+
+/**
+ * Collects the high-frequency player state only inside the mini-player slot, so
+ * progress ticks never recompose the navigation shell or current screen.
+ */
+@Composable
+private fun MiniPlayerHost(
+    musicViewModel: MusicViewModel,
+    albumCoverUrl: Any?,
+    onClick: () -> Unit
+) {
+    val playerUiState by musicViewModel.playerUiState.collectAsState()
+    val currentSong = playerUiState.currentSong ?: return
+    MiniPlayer(
+        song = currentSong,
+        albumCoverUrl = albumCoverUrl,
+        isPlaying = playerUiState.isPlaying,
+        onPlayPauseClick = { musicViewModel.togglePlayPause() },
+        onNextClick = { musicViewModel.skipNext() },
+        onPreviousClick = { musicViewModel.skipPrevious() },
+        onClick = onClick,
+        progressBar = { MiniPlayerProgress(musicViewModel) }
+    )
 }

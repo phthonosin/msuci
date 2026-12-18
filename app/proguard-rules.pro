@@ -18,6 +18,11 @@
 -keep class com.musicplayer.app.data.local.database.entity.** { *; }
 -keep @kotlinx.serialization.Serializable class * { *; }
 
+# InnerTube (YouTube Music) API models + Retrofit service.
+# Gson maps most fields by name (no @SerializedName), so R8 must not rename them.
+-keep class com.musicplayer.app.data.remote.api.** { *; }
+-keepclassmembers class com.musicplayer.app.data.remote.api.** { *; }
+
 # Kotlin Serialization specific
 -keepclassmembers class com.musicplayer.app.data.model.** {
     *** Companion;
@@ -112,3 +117,10 @@
 -keep class com.musicplayer.app.service.** { *; }
 -keep class com.musicplayer.app.widget.** { *; }
 -keep class com.musicplayer.app.worker.** { *; }
+
+
+# Strip verbose/debug logging from release builds (reduces main-thread log/I/O overhead).
+-assumenosideeffects class android.util.Log {
+    public static int v(...);
+    public static int d(...);
+}

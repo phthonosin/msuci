@@ -1,11 +1,19 @@
 package com.musicplayer.app.di
 
 import android.util.Log
+import com.google.gson.Gson
+import com.google.gson.GsonBuilder
+import com.google.gson.JsonDeserializationContext
+import com.google.gson.JsonDeserializer
+import com.google.gson.JsonElement
+import com.musicplayer.app.BuildConfig
 import com.musicplayer.app.data.remote.api.GeniusApi
 import com.musicplayer.app.data.remote.api.LrcLibApi
 import com.musicplayer.app.data.remote.api.LastFmApi
 import com.musicplayer.app.data.remote.api.YoutubeApi
 import com.musicplayer.app.data.remote.api.YouTubeMusicApiService
+import com.musicplayer.app.data.remote.api.YouTubeText
+import com.musicplayer.app.data.remote.api.YouTubeTextRun
 import dagger.Module
 import dagger.Provides
 import dagger.hilt.InstallIn
@@ -16,6 +24,7 @@ import okhttp3.OkHttpClient
 import okhttp3.logging.HttpLoggingInterceptor
 import retrofit2.Retrofit
 import retrofit2.converter.gson.GsonConverterFactory
+import java.lang.reflect.Type
 import java.util.concurrent.TimeUnit
 import javax.inject.Singleton
 
@@ -27,7 +36,7 @@ object NetworkModule {
     @Singleton
     fun provideOkHttpClient(): OkHttpClient {
         val logging = HttpLoggingInterceptor { message ->
-            if (message.contains("Response") || message.contains("Content-Type") || message.contains("http")) {
+            if (BuildConfig.DEBUG && (message.contains("Response") || message.contains("Content-Type") || message.contains("http"))) {
                 Log.d("OkHttp", message)
             }
         }
@@ -44,7 +53,7 @@ object NetworkModule {
         
         return OkHttpClient.Builder()
             .addInterceptor(userAgentInterceptor)
-            .addInterceptor(logging)
+            .apply { if (BuildConfig.DEBUG) addInterceptor(logging) }
             .followRedirects(true)
             .followSslRedirects(true)
             .connectionPool(ConnectionPool(30, 3, TimeUnit.MINUTES))
@@ -105,8 +114,45 @@ object NetworkModule {
         return Retrofit.Builder()
             .baseUrl("https://music.youtube.com/")
             .client(okHttpClient)
-            .addConverterFactory(GsonConverterFactory.create())
+            .addConverterFactory(GsonConverterFactory.create(innerTubeGson))
             .build()
             .create(YouTubeMusicApiService::class.java)
+    }
+
+    /**
+     * InnerTube is inconsistent about text shape: `title` can be `"Up next"` (a bare string)
+     * in `next` responses but `{"runs": [...]}` elsewhere. Without this adapter Gson throws
+     * and the whole response is discarded, which silently empties the radio/queue payloads.
+     */
+    private val innerTubeGson: Gson by lazy {
+        GsonBuilder()
+            .registerTypeAdapter(YouTubeText::class.java, object : JsonDeserializer<YouTubeText> {
+                override fun deserialize(
+                    json: JsonElement?,
+                    typeOfT: Type?,
+                    context: JsonDeserializationContext
+                ): YouTubeText {
+                    if (json == null || json.isJsonNull) return YouTubeText()
+                    if (json.isJsonPrimitive) return YouTubeText(listOf(YouTubeTextRun(text = json.asString)))
+
+                    val runsArray = if (json.isJsonArray) {
+                        json.asJsonArray
+                    } else {
+                        json.asJsonObject.get("runs")?.takeIf { it.isJsonArray }?.asJsonArray
+                    }
+                    if (runsArray != null) {
+                        val runs = runsArray.mapNotNull { element ->
+                            runCatching {
+                                context.deserialize<YouTubeTextRun>(element, YouTubeTextRun::class.java)
+                            }.getOrNull()
+                        }
+                        return YouTubeText(runs)
+                    }
+
+                    val simple = json.asJsonObject.get("simpleText")?.takeIf { it.isJsonPrimitive }?.asString
+                    return YouTubeText(simple?.let { listOf(YouTubeTextRun(text = it)) })
+                }
+            })
+            .create()
     }
 }

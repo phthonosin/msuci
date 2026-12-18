@@ -41,14 +41,18 @@ class SearchViewModel @Inject constructor(
         }
         
         searchJob = viewModelScope.launch {
-            delay(150) // Faster debounce
+            delay(100) // Faster debounce
             _isSearching.value = true
             try {
                 // Use a flow to get raw results immediately, then enriched ones
                 searchRepository.searchSongsFlow(query).collect { results ->
                     _searchResults.value = results
-                    
+
                     if (results.isNotEmpty()) {
+                        // Raw results are visible now; don't keep the spinner up while
+                        // the background metadata/artwork enrichment is still running.
+                        _isSearching.value = false
+
                         val topSong = results.first()
                         val trimmedQuery = query.trim()
                         // Automatically save query to search history even if song is not played

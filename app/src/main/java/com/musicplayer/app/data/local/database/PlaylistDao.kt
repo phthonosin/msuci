@@ -9,8 +9,15 @@ import kotlinx.coroutines.flow.Flow
 @Dao
 interface PlaylistDao {
     @Query("""
-        SELECT p.*, (SELECT COUNT(*) FROM PlaylistSongCrossRef WHERE playlistId = p.id) as songCount 
-        FROM playlists p 
+        SELECT p.id AS id,
+               p.name AS name,
+               p.description AS description,
+               p.thumbnailUrl AS thumbnailUrl,
+               p.isPinned AS isPinned,
+               COUNT(c.songId) AS songCount
+        FROM playlists p
+        LEFT JOIN PlaylistSongCrossRef c ON c.playlistId = p.id
+        GROUP BY p.id, p.name, p.description, p.thumbnailUrl, p.isPinned
         ORDER BY p.isPinned DESC, p.name ASC
     """)
     fun getAllPlaylistsWithCount(): Flow<List<PlaylistWithCount>>
@@ -38,7 +45,7 @@ interface PlaylistDao {
 
     @RewriteQueriesToDropUnusedColumns
     @Transaction
-    @Query("SELECT * FROM songs INNER JOIN PlaylistSongCrossRef ON songs.id = PlaylistSongCrossRef.songId WHERE PlaylistSongCrossRef.playlistId = :playlistId ORDER BY PlaylistSongCrossRef.addedAt ASC")
+    @Query("SELECT * FROM songs INNER JOIN PlaylistSongCrossRef ON songs.id = PlaylistSongCrossRef.songId WHERE PlaylistSongCrossRef.playlistId = :playlistId ORDER BY PlaylistSongCrossRef.addedAt DESC")
     fun getSongsInPlaylist(playlistId: String): Flow<List<SongEntity>>
 
     @Insert(onConflict = OnConflictStrategy.IGNORE)

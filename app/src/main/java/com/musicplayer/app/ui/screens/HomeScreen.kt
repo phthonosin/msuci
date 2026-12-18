@@ -81,10 +81,11 @@ fun HomeScreen(
             // 1. TOP SECTION: RECENT ARTISTS
             item {
                 SectionHeader("Top Artists")
+                // Show every recent/top artist with a name; the card falls back to the
+                // artist's initial when artwork isn't available yet.
                 val displayedArtists = recentArtists.filter { 
-                    !it.imageUrl.isNullOrBlank() && 
-                    it.name != "Unknown Artist" && 
-                    it.name.isNotBlank() 
+                    it.name.isNotBlank() && 
+                    !it.name.equals("Unknown Artist", ignoreCase = true)
                 }
                 if (displayedArtists.isEmpty()) {
                     Text("Play some music to see artists here", style = MaterialTheme.typography.bodyMedium, color = Color.Gray)
@@ -93,7 +94,7 @@ fun HomeScreen(
                         horizontalArrangement = Arrangement.spacedBy(16.dp),
                         contentPadding = PaddingValues(end = 16.dp)
                     ) {
-                        items(displayedArtists) { artist ->
+                        items(displayedArtists, key = { it.name }) { artist ->
                             RecentArtistCard(artist = artist, onClick = { onArtistClick(artist.name) })
                         }
                     }
@@ -110,7 +111,7 @@ fun HomeScreen(
                         horizontalArrangement = Arrangement.spacedBy(16.dp),
                         contentPadding = PaddingValues(end = 16.dp)
                     ) {
-                        items(allPlaylists) { playlist ->
+                        items(allPlaylists, key = { it.id }) { playlist ->
                             PlaylistCard(
                                 playlist = playlist,
                                 onClick = { onPlaylistClick(playlist) }
@@ -130,7 +131,7 @@ fun HomeScreen(
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
                         contentPadding = PaddingValues(end = 16.dp)
                     ) {
-                        items(recentSongs) { song ->
+                        items(recentSongs, key = { it.id }) { song ->
                             val isSelected = selectedSongs.contains(song)
                             SquareSongCard(
                                 song = song,
@@ -218,7 +219,7 @@ fun HomeScreen(
                         )
                     }
                     IconButton(onClick = {
-                        selectedSongs.forEach { musicViewModel.downloadSong(it) }
+                        musicViewModel.downloadSongs(selectedSongs)
                         isSelectionMode = false
                         selectedSongs = emptySet()
                     }) {
@@ -256,7 +257,7 @@ fun HomeScreen(
                 title = { Text("Add to Playlist") },
                 text = {
                     LazyColumn {
-                        items(playlists) { playlist ->
+                        items(playlists, key = { it.id }) { playlist ->
                             ListItem(
                                 headlineContent = { Text(playlist.name) },
                                 leadingContent = { Icon(Icons.AutoMirrored.Filled.PlaylistPlay, contentDescription = null) },

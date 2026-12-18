@@ -50,6 +50,8 @@ import com.musicplayer.app.ui.components.SongItem
 import com.musicplayer.app.ui.viewmodel.MusicViewModel
 import com.musicplayer.app.ui.viewmodel.PlaylistViewModel
 import java.io.File
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import java.io.FileOutputStream
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -69,7 +71,6 @@ fun PlaylistScreen(
     val searchQuery by viewModel.searchQuery.collectAsState()
     val currentPlaylist by viewModel.currentPlaylist.collectAsState()
     val playlists by musicViewModel.allPlaylists.collectAsState()
-    val downloadProgress by musicViewModel.downloadProgress.collectAsState()
     
     var selectedSongs by remember { mutableStateOf(setOf<Song>()) }
     var isSelectionMode by remember { mutableStateOf(false) }
@@ -261,7 +262,7 @@ fun PlaylistScreen(
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             // Modern Download Button
                             IconButton(
-                                onClick = { allSongs.forEach { musicViewModel.downloadSong(it) } },
+                                onClick = { musicViewModel.downloadSongs(allSongs) },
                                 modifier = Modifier.size(44.dp)
                             ) {
                                 Icon(
@@ -299,6 +300,13 @@ fun PlaylistScreen(
                 // 4. Songs List
                 items(songs, key = { it.id }) { song ->
                     val isSelected = selectedSongs.contains(song)
+                    // Per-row progress subscription: only the active download's row
+                    // recomposes on progress ticks, not the whole playlist screen.
+                    val downloadProgress by remember(song.id) {
+                        musicViewModel.downloadProgress
+                            .map { it[song.id] }
+                            .distinctUntilChanged()
+                    }.collectAsState(initial = null)
                     
                     // Proactively fetch high-res metadata if missing
                     LaunchedEffect(song.id, song.thumbnailUrl) {
@@ -320,7 +328,7 @@ fun PlaylistScreen(
                         },
                         showSelection = isSelectionMode,
                         isSelected = isSelected,
-                        downloadProgress = downloadProgress[song.id],
+                        downloadProgress = downloadProgress,
                         onCancelDownload = { musicViewModel.cancelDownload(song.id) },
                         onDownloadClick = { musicViewModel.downloadSong(song) },
                         onDeleteDownload = { musicViewModel.deleteDownload(song) },
@@ -423,7 +431,7 @@ fun PlaylistScreen(
                             )
                         }
                         IconButton(onClick = {
-                            selectedSongs.forEach { musicViewModel.downloadSong(it) }
+                            musicViewModel.downloadSongs(selectedSongs)
                             isSelectionMode = false
                             selectedSongs = emptySet()
                         }) {
@@ -460,7 +468,7 @@ fun PlaylistScreen(
                 title = { Text("Add to Playlist") },
                 text = {
                     LazyColumn {
-                        items(playlists) { playlist ->
+                        items(playlists, key = { it.id }) { playlist ->
                             ListItem(
                                 headlineContent = { Text(playlist.name) },
                                 leadingContent = { Icon(Icons.AutoMirrored.Filled.PlaylistPlay, contentDescription = null) },

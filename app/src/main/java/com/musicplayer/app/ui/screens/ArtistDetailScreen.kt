@@ -124,7 +124,7 @@ fun ArtistDetailScreen(
                             )
                         }
 
-                        items(topTracks) { song ->
+                        items(topTracks, key = { it.id }) { song ->
                             val isSelected = selectedSongs.contains(song)
                             SongItem(
                                 song = song,
@@ -210,7 +210,7 @@ fun ArtistDetailScreen(
                         )
                     }
                     IconButton(onClick = {
-                        selectedSongs.forEach { musicViewModel.downloadSong(it) }
+                        musicViewModel.downloadSongs(selectedSongs)
                         isSelectionMode = false
                         selectedSongs = emptySet()
                     }) {
@@ -250,7 +250,7 @@ fun ArtistDetailScreen(
             title = { Text("Add to Playlist") },
             text = {
                 LazyColumn {
-                    items(playlists) { playlist ->
+                    items(playlists, key = { it.id }) { playlist ->
                         ListItem(
                             headlineContent = { Text(playlist.name) },
                             leadingContent = { Icon(Icons.AutoMirrored.Filled.PlaylistPlay, contentDescription = null) },

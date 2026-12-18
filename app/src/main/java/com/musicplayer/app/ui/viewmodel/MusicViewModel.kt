@@ -7,9 +7,6 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.asFlow
 import androidx.lifecycle.viewModelScope
 import androidx.media3.common.util.UnstableApi
-import androidx.work.Data
-import androidx.work.ExistingWorkPolicy
-import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import com.musicplayer.app.data.local.database.StreamUrlCacheDao
@@ -21,12 +18,13 @@ import com.musicplayer.app.data.model.PlayerState
 import com.musicplayer.app.data.repository.LyricsRepository
 import com.musicplayer.app.data.repository.MetadataRepository
 import com.musicplayer.app.data.repository.PlaylistRepository
+import com.musicplayer.app.data.repository.SearchRepository
 import com.musicplayer.app.data.repository.SongRepository
 import com.musicplayer.app.data.repository.NotificationRepository
 import com.musicplayer.app.playback.MusicPlayer
 import com.musicplayer.app.util.YoutubeDlUtil
 import com.musicplayer.app.util.LyricsParser
-import com.musicplayer.app.worker.DownloadWorker
+import com.musicplayer.app.worker.DownloadScheduler
 import com.google.mlkit.nl.languageid.LanguageIdentification
 import com.google.mlkit.nl.languageid.LanguageIdentifier
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -50,10 +48,13 @@ class MusicViewModel @Inject constructor(
     private val playlistRepository: PlaylistRepository,
     private val songRepository: SongRepository,
     private val notificationRepository: NotificationRepository,
-    private val streamUrlCacheDao: StreamUrlCacheDao
+    private val searchRepository: SearchRepository,
+    private val streamUrlCacheDao: StreamUrlCacheDao,
+    private val downloadScheduler: DownloadScheduler
 ) : AndroidViewModel(application) {
 
     companion object {
+        private const val PLAYER_CLIENTS_COUNT = 3
         private val METADATA_CLEAN_REGEX = Regex("""(?i)\(\s*official.*?\s*\)|\[\s*official.*?\s*\]|\(\s*video.*?\s*\)|\[\s*video.*?\s*\]|\(\s*lyrics.*?\s*\)|\[\s*lyrics.*?\s*\]|\(\s*audio.*?\s*\)|\[\s*audio.*?\s*\]|\(\s*hd.*?\s*\)|\[\s*hd.*?\s*\]|\(\s*4k.*?\s*\)|\[\s*4k.*?\s*\]|official|video|music|lyrics|audio|hd|4k|ft\..+|feat\..+""")
         private val WHITESPACE_REGEX = Regex("""\s+""")
         
@@ -67,6 +68,14 @@ class MusicViewModel @Inject constructor(
             .connectTimeout(1500, java.util.concurrent.TimeUnit.MILLISECONDS)
             .readTimeout(1500, java.util.concurrent.TimeUnit.MILLISECONDS)
             .retryOnConnectionFailure(true)
+            // Probe over IPv4 only, matching the playback path. yt-dlp mints googlevideo
+            // URLs bound to the extracting IPv4 address, so an IPv6 probe/playback gets 403.
+            .dns(object : okhttp3.Dns {
+                override fun lookup(hostname: String): List<java.net.InetAddress> {
+                    val all = okhttp3.Dns.SYSTEM.lookup(hostname)
+                    return all.filterIsInstance<java.net.Inet4Address>().ifEmpty { all }
+                }
+            })
             .build()
     }
 
@@ -77,6 +86,11 @@ class MusicViewModel @Inject constructor(
         get() = _activePlaylist.value
         set(value) { _activePlaylist.value = value }
 
+    private var mergedPlaylist: List<Song>? = null
+    private var mergedCurrentId: String? = null
+    private var mergedBaseQueue: List<Song>? = null
+    private var mergedQueue: List<Song>? = null
+
     val playerState: StateFlow<PlayerState> = combine(
         musicPlayer.playerState,
         _activePlaylist
@@ -85,16 +99,39 @@ class MusicViewModel @Inject constructor(
             baseState
         } else {
             val currentId = baseState.currentSong.id
-            val currentIndex = playlist.indexOfFirst { it.id == currentId }
-            if (currentIndex != -1) {
-                val remainingPlaylistSongs = playlist.drop(currentIndex + 1)
-                val combinedQueue = (baseState.queue + remainingPlaylistSongs).distinctBy { it.id }
-                baseState.copy(queue = combinedQueue)
+            // Reuse the merged queue across progress-only ticks (10/sec).
+            val cached = mergedQueue
+            if (cached != null &&
+                mergedPlaylist === playlist &&
+                mergedCurrentId == currentId &&
+                mergedBaseQueue === baseState.queue
+            ) {
+                baseState.copy(queue = cached)
             } else {
-                baseState
+                val currentIndex = playlist.indexOfFirst { it.id == currentId }
+                if (currentIndex != -1) {
+                    val remainingPlaylistSongs = playlist.drop(currentIndex + 1)
+                    val combinedQueue = (baseState.queue + remainingPlaylistSongs).distinctBy { it.id }
+                    mergedPlaylist = playlist
+                    mergedCurrentId = currentId
+                    mergedBaseQueue = baseState.queue
+                    mergedQueue = combinedQueue
+                    baseState.copy(queue = combinedQueue)
+                } else {
+                    baseState
+                }
             }
         }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), PlayerState())
+
+    /**
+     * Player state without high-frequency progress ticks. Screens collect this so
+     * playback progress doesn't recompose entire screen trees 10 times per second.
+     */
+    val playerUiState: StateFlow<PlayerState> = playerState
+        .map { it.copy(progress = 0L, duration = 0L) }
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), PlayerState())
 
     private val _lyrics = MutableStateFlow<String?>(null)
     val lyrics: StateFlow<String?> = _lyrics.asStateFlow()
@@ -136,10 +173,12 @@ class MusicViewModel @Inject constructor(
     
     private var lastDiscoverySeedId: String? = null
     private val playedSongHistory = mutableListOf<Song>()
-    private val failedSongIds = mutableSetOf<String>()
+    private val failedSongIds = java.util.Collections.newSetFromMap(
+        java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+    )
     private val processingIds = MutableStateFlow<Set<String>>(emptySet())
     private val fetchingMetadataIds = MutableStateFlow<Set<String>>(emptySet())
-    private val prefetchJobMap = mutableMapOf<String, Job>()
+    private val prefetchJobMap = java.util.concurrent.ConcurrentHashMap<String, Job>()
     private val prefetchMutex = Mutex()
     private val languageIdentifier: LanguageIdentifier = LanguageIdentification.getClient()
 
@@ -150,14 +189,27 @@ class MusicViewModel @Inject constructor(
     private val _sleepTimerRemaining = MutableStateFlow<Long?>(null)
     val sleepTimerRemaining: StateFlow<Long?> = _sleepTimerRemaining.asStateFlow()
 
-    private val backgroundQueueJobs = mutableMapOf<String, Job>()
+    private val backgroundQueueJobs = java.util.concurrent.ConcurrentHashMap<String, Job>()
+
+    // Coalesces concurrent URL resolutions for the same song so a prefetch, a queue
+    // load and a direct play don't each spawn their own (slow) yt-dlp process. A direct
+    // play upgrades an in-flight background prefetch so it never waits behind the
+    // background extraction queue.
+    private data class PendingResolution(
+        val deferred: Deferred<String?>,
+        val priority: Boolean
+    )
+    private val resolvingLock = Any()
+    private val resolvingUrls = java.util.concurrent.ConcurrentHashMap<String, PendingResolution>()
 
     private fun cancelBackgroundQueuing() {
         Log.d("MusicViewModel", "Cancelling all background queuing and discovery")
-        backgroundQueueJobs.values.forEach { it.cancel() }
+        // Snapshot: cancel() can synchronously fire completion handlers that remove
+        // entries from these maps, which must not happen mid-iteration.
+        backgroundQueueJobs.values.toList().forEach { it.cancel() }
         backgroundQueueJobs.clear()
-        
-        prefetchJobMap.values.forEach { it.cancel() }
+
+        prefetchJobMap.values.toList().forEach { it.cancel() }
         prefetchJobMap.clear()
         
         discoveryJob?.cancel()
@@ -395,13 +447,14 @@ class MusicViewModel @Inject constructor(
                 }
             }.launchIn(viewModelScope)
 
-        // Proactive queue URL refresh: ensure next 3 songs have fresh URLs
+        // Proactive queue URL refresh: ensure next 2 songs have fresh URLs without
+        // flooding the extractor.
         playerState.map { it.currentSong?.id to it.queue }
             .distinctUntilChanged { old, new -> old.first == new.first && old.second.map { it.id } == new.second.map { it.id } }
             .onEach { (_, queue) ->
                 if (queue.isNotEmpty()) {
                     viewModelScope.launch {
-                        queue.take(3).forEach { song ->
+                        queue.take(2).forEach { song ->
                             val cached = musicPlayer.getCachedUrl(song.id)
                             if (cached == null || cached.startsWith("http")) {
                                 val freshUrl = resolveStreamUrl(song, isPriority = false)
@@ -587,11 +640,15 @@ class MusicViewModel @Inject constructor(
 
             Log.d("Qwali4", "Starting Deep Discovery for: $realTitle by $realArtist")
 
-            // Detect language with track-first hierarchy
-            val artistTags = metadataRepository.getArtistTopTags(realArtist)
-            val trackTags = metadataRepository.getTrackTags(realArtist, realTitle)
-            val artistTagsList = artistTags.map { it.name.lowercase() }
-            val trackTagsList = trackTags.map { it.name.lowercase() }
+            // Tag source: Last.fm's tag/similarity endpoints are Pro-gated (HTTP 403), so the
+            // tag vector is built from MusicBrainz community tags plus the track's iTunes
+            // genre. Same TF-IDF/MMR formula as before, just fed by sources that still work.
+            val artistTagsList = try {
+                metadataRepository.getArtistTags(realArtist).toList()
+            } catch (e: Exception) { emptyList() }
+            val trackTagsList = try {
+                metadataRepository.getTrackGenreTags(realArtist, realTitle).toList()
+            } catch (e: Exception) { emptyList() }
             
             val commonLanguages = mapOf(
                 "tamil" to "tamil", "hindi" to "hindi", "telugu" to "telugu", "malayalam" to "malayalam",
@@ -678,44 +735,68 @@ class MusicViewModel @Inject constructor(
             // Rule 5: Widen candidate pool across multiple sources before ranking
             val rawCandidatePool = mutableListOf<Pair<Song, Int>>()
 
-            // TIER 1: Last.fm Similar Tracks (Direct Hits)
-            val similar = metadataRepository.getSimilarTracks(realArtist, realTitle)
-            val tier1Raw = searchLastFmTracks(similar.take(15).map { it.name to it.artist.name }, detectedLanguage)
-            tier1Raw.forEach { rawCandidatePool.add(it to 1) }
-            Log.d("Qwali4", "Tier 1 (Similar Tracks) raw count: ${tier1Raw.size}")
+            // TIER 1: YouTube Music's own "up next" mix for the seed track. This is the
+            // strongest signal available now that Last.fm's similarity endpoints are
+            // Pro-gated, and it already respects region/language.
+            val radioTracks = try {
+                searchRepository.getRecommendations(seedSong.id)
+            } catch (e: Exception) {
+                Log.w("Qwali4", "Tier 1 (YT Music radio) failed", e)
+                emptyList()
+            }
+            radioTracks.filter { it.id != seedSong.id && isSongValidForQueuing(it) }
+                .forEach { rawCandidatePool.add(it to 1) }
+            Log.d("Qwali4", "Tier 1 (YT Music radio) raw count: ${radioTracks.size}")
 
-            // TIER 2: Language-based Discovery (Personalized)
-            if (detectedLanguage != null) {
-                try {
-                    val langQuery = "songs like $realTitle $realArtist $detectedLanguage lyrics"
-                    val results = YoutubeDlUtil.search(getApplication(), langQuery)
-                    results.filter { it.id != seedSong.id && isSongValidForQueuing(it) }.take(10)
-                        .forEach { rawCandidatePool.add(it to 2) }
-                } catch (e: Exception) {
-                    Log.w("Qwali4", "Tier 2 (Language Discovery) failed", e)
+            // TIER 2: Related-artist graph (Deezer, free/no key) — the "connection" signal
+            // that replaces Last.fm's similar-artist list.
+            val relatedArtists = try {
+                metadataRepository.getRelatedArtists(realArtist)
+            } catch (e: Exception) {
+                emptyList()
+            }
+            try {
+                val relatedTracks = relatedArtists.take(4).flatMap { artistName ->
+                    try {
+                        val q = if (detectedLanguage != null) "$artistName songs $detectedLanguage" else "$artistName top songs"
+                        searchRepository.quickSearch(q, limit = 5)
+                            .filter { isSongValidForQueuing(it) }
+                            .shuffled().take(2)
+                    } catch (e: Exception) { emptyList() }
                 }
+                relatedTracks.forEach { rawCandidatePool.add(it to 2) }
+                Log.d("Qwali4", "Tier 2 (Related artists) raw count: ${relatedTracks.size} from ${relatedArtists.size} artists")
+            } catch (e: Exception) {
+                Log.w("Qwali4", "Tier 2 (Related artists) failed", e)
             }
 
-            // TIER 3: Similar Artists (Expansion)
+            // TIER 3: Expand on the artists that showed up in the radio mix.
             try {
-                val similarArtists = metadataRepository.getSimilarArtists(realArtist)
-                val artistTracks = similarArtists.take(5).flatMap { artist ->
+                val radioArtists = radioTracks.map { it.artist }
+                    .filter { it.isNotBlank() && !it.equals(realArtist, ignoreCase = true) }
+                    .distinctBy { it.lowercase() }
+                    .take(3)
+                val artistTracks = radioArtists.flatMap { artistName ->
                     try {
-                        val searchQuery = if (detectedLanguage != null) "${artist.name} songs $detectedLanguage lyrics" else "top songs by ${artist.name} lyrics"
-                        val results = YoutubeDlUtil.search(getApplication(), searchQuery)
-                        results.filter { isSongValidForQueuing(it) }.shuffled().take(3)
+                        val searchQuery = if (detectedLanguage != null) "$artistName songs $detectedLanguage lyrics" else "top songs by $artistName lyrics"
+                        val results = searchRepository.quickSearch(searchQuery, limit = 5)
+                        results.filter { isSongValidForQueuing(it) }.shuffled().take(2)
                     } catch (e: Exception) { emptyList() }
                 }
                 artistTracks.forEach { rawCandidatePool.add(it to 3) }
             } catch (e: Exception) {}
 
-            // TIER 4: Genre/Tag Discovery (Broad context)
+            // TIER 4: Broad "similar songs" search as a last resort.
             if (rawCandidatePool.size < 15) {
                 try {
-                    val topTag = artistTags.firstOrNull { it.name.lowercase() != detectedLanguage }?.name ?: detectedLanguage ?: "pop"
-                    val tagTracks = metadataRepository.getTopTracksByTag(topTag)
-                    val tagFound = searchLastFmTracks(tagTracks.take(10).map { it.name to it.artist.name }, detectedLanguage)
-                    tagFound.forEach { rawCandidatePool.add(it to 4) }
+                    val broadQuery = if (detectedLanguage != null) {
+                        "$realTitle $realArtist similar songs $detectedLanguage"
+                    } else {
+                        "$realTitle $realArtist similar songs"
+                    }
+                    searchRepository.quickSearch(broadQuery, limit = 10)
+                        .filter { isSongValidForQueuing(it) }
+                        .forEach { rawCandidatePool.add(it to 4) }
                 } catch (e: Exception) {}
             }
 
@@ -742,8 +823,27 @@ class MusicViewModel @Inject constructor(
             Log.d("Qwali4", "Widen candidate pool size after filtering: ${validCandidates.size}")
 
             // Rule 1 & Rule 3: TF-IDF Tag Weighting + Blended Signals + Exploration Jitter
-            val seedTags = (trackTagsList + artistTagsList).toSet()
+            val seedTags = (trackTagsList + artistTagsList + listOfNotNull(detectedLanguage)).toSet()
             val rng = java.util.Random()
+
+            // Candidate tag vectors from iTunes genre metadata (fast, parallel, cached).
+            // MusicBrainz artist tags are serialized for the seed only (1 req/s limit), so
+            // candidates get their per-track genre tags ("bollywood", "indian pop", "pop",
+            // "telugu", ...) plus any shared language tag.
+            val genreLookupSongs = validCandidates.map { it.first }.distinctBy { it.id }.take(16)
+            val candidateTagsById: Map<String, Set<String>> = coroutineScope {
+                genreLookupSongs.map { candidate ->
+                    async {
+                        val genre = try {
+                            metadataRepository.getTrackGenreTags(candidate.artist, candidate.title)
+                        } catch (e: Exception) {
+                            emptySet<String>()
+                        }
+                        candidate.id to genre
+                    }
+                }.awaitAll().toMap()
+            }
+            val relatedArtistKeys = relatedArtists.map { it.lowercase().trim() }.toSet()
 
             data class CandidateScore(
                 val song: Song,
@@ -760,24 +860,32 @@ class MusicViewModel @Inject constructor(
                     else -> 0.50
                 }
 
-                val candidateTags = try {
-                    metadataRepository.getArtistTopTags(song.artist).map { it.name.lowercase() }.toSet()
-                } catch (e: Exception) { emptySet() }
+                val candidateLanguageTags = if (detectedLanguage != null && isSongInLanguage(song, detectedLanguage)) {
+                    setOf(detectedLanguage)
+                } else {
+                    emptySet()
+                }
+                val candidateTags = (candidateTagsById[song.id] ?: emptySet()) + candidateLanguageTags
 
                 val tagSimilarity = computeWeightedTagSimilarity(candidateTags, seedTags)
+                val artistAffinity = if (relatedArtistKeys.contains(song.artist.lowercase().trim())) 1.0 else 0.0
                 val cooldownMultiplier = computeArtistCooldownPenalty(song.artist, realArtist)
                 val explorationJitter = if (rng.nextDouble() < 0.20) rng.nextDouble() * 0.15 else 0.0
 
-                val blendedScore = (0.50 * baseTierScore + 0.35 * tagSimilarity + explorationJitter) * cooldownMultiplier
+                val blendedScore =
+                    (0.45 * baseTierScore + 0.22 * tagSimilarity + 0.18 * artistAffinity + explorationJitter) * cooldownMultiplier
                 CandidateScore(song, tier, blendedScore, song.artist)
             }.sortedByDescending { it.totalScore }
 
-            // Rule 2: Maximal Marginal Relevance (MMR) Selection for Diversity
+            // Rule 2: Maximal Marginal Relevance (MMR) Selection for Diversity.
+            // Indian-language catalogs have sparse, near-uniform tags, so the diversity term
+            // needs more weight there (lower lambda) or the queue repeats the same artists.
+            val indianLanguages = setOf("tamil", "hindi", "telugu", "malayalam", "punjabi", "bengali", "marathi", "kannada")
             val selectedSongs = mutableListOf<Song>()
             val remainingCandidates = scoredCandidates.toMutableList()
-            val lambda = 0.65 // Balance parameter: 0.65 relevance, 0.35 diversity
+            val lambda = if (detectedLanguage in indianLanguages) 0.40 else 0.65
 
-            while (selectedSongs.size < 10 && remainingCandidates.isNotEmpty()) {
+            while (selectedSongs.size < 6 && remainingCandidates.isNotEmpty()) {
                 if (selectedSongs.isEmpty()) {
                     val best = remainingCandidates.removeAt(0)
                     selectedSongs.add(best.song)
@@ -817,33 +925,11 @@ class MusicViewModel @Inject constructor(
 
             for (song in selectedSongs) {
                 loadAndQueueNext(song)
-                delay(300)
+                delay(150)
             }
         } catch (e: Exception) {
             Log.e("Qwali4", "Deep discovery failed completely", e)
         }
-    }
-
-    private suspend fun searchLastFmTracks(tracks: List<Pair<String, String>>, language: String? = null): List<Song> = coroutineScope {
-        tracks.map { (name, artist) ->
-            async {
-                try {
-                    val query = if (language != null) "$artist $name $language" else "$artist $name"
-                    val results = YoutubeDlUtil.search(getApplication(), query)
-                    
-                    // Prioritize results that pass the language check
-                    val bestMatch = if (language != null) {
-                        results.filter { isSongValidForQueuing(it) }
-                            .firstOrNull { isSongInLanguage(it, language) }
-                            ?: results.firstOrNull { isSongValidForQueuing(it) }
-                    } else {
-                        results.firstOrNull { isSongValidForQueuing(it) }
-                    }
-                    
-                    bestMatch ?: results.firstOrNull()
-                } catch (e: Exception) { null }
-            }
-        }.awaitAll().filterNotNull()
     }
 
     private suspend fun isSongInLanguage(song: Song, targetLanguage: String): Boolean {
@@ -926,41 +1012,46 @@ class MusicViewModel @Inject constructor(
             .replace(WHITESPACE_REGEX, " ")
     }
 
-    fun downloadSong(song: Song) = viewModelScope.launch(Dispatchers.IO) {
-        _downloadMessage.emit("Song added to download queue")
-        notificationRepository.insertNotification("Download Queued", song.title)
-
-        songRepository.insertSong(song)
-        // Add to downloads playlist immediately if not already there
-        if (!playlistRepository.isSongInPlaylist(song.id, downloadsPlaylistId)) {
-            playlistRepository.addSongToPlaylist(song.id, downloadsPlaylistId)
-        }
-        
-        val inputData = Data.Builder()
-            .putString("song_id", song.id)
-            .putString("song_url", song.streamUrl ?: "https://www.youtube.com/watch?v=${song.id}")
-            .build()
-            
-        val downloadRequest = OneTimeWorkRequestBuilder<DownloadWorker>()
-            .setInputData(inputData)
-            .addTag("download_task")
-            .addTag("id_${song.id}")
-            .build()
-            
-        // Using APPEND ensures that multiple requests form a chain.
-        // It runs in the background via WorkManager even if the app is closed.
-        WorkManager.getInstance(getApplication()).enqueueUniqueWork(
-            "song_download_queue",
-            ExistingWorkPolicy.APPEND,
-            downloadRequest
-        )
+    fun downloadSong(song: Song) {
+        downloadSongs(listOf(song))
     }
 
-    fun downloadAllFavorites() = viewModelScope.launch {
-        playlistRepository.getSongsInPlaylist(favoritesPlaylistId).first().forEach { song ->
-            if (!downloadedSongIds.value.contains(song.id)) {
-                downloadSong(song)
+    /**
+     * Queues every song as its own independent WorkManager job so one failure can
+     * never cancel the songs behind it. Songs already on disk are skipped.
+     */
+    fun downloadSongs(songs: Collection<Song>) {
+        if (songs.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val queued = mutableListOf<Song>()
+            val seen = mutableSetOf<String>()
+            for (song in songs) {
+                if (!seen.add(song.id)) continue
+                if (downloadScheduler.enqueue(song)) {
+                    queued.add(song)
+                }
             }
+            if (queued.isEmpty()) {
+                _downloadMessage.emit("Songs are already downloaded")
+                return@launch
+            }
+            if (queued.size == 1) {
+                _downloadMessage.emit("Song added to download queue")
+                notificationRepository.insertNotification("Download Queued", queued.first().title)
+            } else {
+                _downloadMessage.emit("${queued.size} songs added to download queue")
+                notificationRepository.insertNotification(
+                    "Download Queued",
+                    "${queued.size} songs queued for download"
+                )
+            }
+        }
+    }
+
+    fun downloadAllFavorites() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val favorites = playlistRepository.getSongsInPlaylist(favoritesPlaylistId).first()
+            downloadSongs(favorites)
         }
     }
 
@@ -1007,7 +1098,7 @@ class MusicViewModel @Inject constructor(
     }
 
     fun cancelDownload(songId: String) {
-        WorkManager.getInstance(getApplication()).cancelUniqueWork("download_$songId")
+        downloadScheduler.cancel(songId)
     }
 
     fun playSong(song: Song) {
@@ -1084,7 +1175,9 @@ class MusicViewModel @Inject constructor(
             
             val index = songs.indexOfFirst { it.id == song.id }
             if (index != -1) {
-                for (nextSong in songs.drop(index + 1)) {
+                // Only warm the next few tracks; queuing an entire long playlist here
+                // spawned a yt-dlp process per song and starved playback on mid-range phones.
+                for (nextSong in songs.drop(index + 1).take(8)) {
                     loadAndQueueNext(nextSong, bypassValidation = true)
                 }
             }
@@ -1152,11 +1245,49 @@ class MusicViewModel @Inject constructor(
         }
     }
 
-    private suspend fun resolveStreamUrl(song: Song, isPriority: Boolean = false): String? = withContext(Dispatchers.IO) {
+    private suspend fun resolveStreamUrl(song: Song, isPriority: Boolean = false): String? {
+        // 1. Serve already-resolved URLs instantly.
+        musicPlayer.getCachedUrl(song.id)?.let { return it }
+
+        // 2. Reuse an in-flight resolution for this song, unless a priority play needs to
+        // bypass a background extraction that may be queued behind other prefetches.
+        val target = synchronized(resolvingLock) {
+            val existing = resolvingUrls[song.id]
+            if (existing != null && (!isPriority || existing.priority)) {
+                existing.deferred
+            } else {
+                val deferred = viewModelScope.async(Dispatchers.IO, CoroutineStart.LAZY) {
+                    resolveStreamUrlInternal(song, isPriority)
+                }
+                val pending = PendingResolution(deferred, isPriority)
+                resolvingUrls[song.id] = pending
+                deferred.invokeOnCompletion {
+                    synchronized(resolvingLock) {
+                        if (resolvingUrls[song.id] === pending) resolvingUrls.remove(song.id)
+                    }
+                }
+                deferred.start()
+                deferred
+            }
+        }
+        return awaitResolvedUrl(target)
+    }
+
+    private suspend fun awaitResolvedUrl(deferred: Deferred<String?>): String? {
+        return try {
+            deferred.await()
+        } catch (e: CancellationException) {
+            // Propagate only if *this* caller was cancelled; otherwise the shared
+            // resolution job simply ended without a URL.
+            if (kotlin.coroutines.coroutineContext.isActive) null else throw e
+        }
+    }
+
+    private suspend fun resolveStreamUrlInternal(song: Song, isPriority: Boolean): String? = withContext(Dispatchers.IO) {
         // 0. Check for local path (either in the passed object or the database)
         val savedSong = songRepository.getSongById(song.id)
         val localPath = savedSong?.localPath ?: song.localPath
-        
+
         if (localPath != null && File(localPath).exists()) {
             Log.d("MusicViewModel", "Serving local file for ${song.id}")
             return@withContext localPath
@@ -1164,46 +1295,101 @@ class MusicViewModel @Inject constructor(
 
         // 1. Check DB Cache first
         val cached = streamUrlCacheDao.getCachedUrl(song.id)
-        if (cached != null && System.currentTimeMillis() - cached.timestamp < 30 * 60 * 1000) {
-            Log.d("MusicViewModel", "Serving stream from DB cache for ${song.id}")
-            if (verifyUrl(cached.url)) return@withContext cached.url
-            else streamUrlCacheDao.deleteCachedUrl(song.id)
+        if (cached != null) {
+            if (cached.url.startsWith("/") || cached.url.startsWith("file:")) {
+                // Cached entry is already a downloaded file.
+                val f = File(cached.url.removePrefix("file://"))
+                if (f.exists() && f.length() > 4096) return@withContext cached.url
+                streamUrlCacheDao.deleteCachedUrl(song.id)
+            } else {
+                val age = System.currentTimeMillis() - cached.timestamp
+                if (age in 0 until streamUrlTtlMs(cached.url)) return@withContext cached.url
+                streamUrlCacheDao.deleteCachedUrl(song.id)
+            }
         }
 
         try {
             val t0 = System.currentTimeMillis()
             Log.d("TIMING", "resolveStreamUrl START for ${song.id} (priority=$isPriority)")
-            
+
             // If priority is true, we bypass the limited dispatcher to avoid being queued behind background tasks
             val dispatcher = if (isPriority) Dispatchers.IO else extractionDispatcher
-            
+            val watchUrl = song.streamUrl ?: "https://www.youtube.com/watch?v=${song.id}"
+
+            // Fast path: extract a direct audio URL and stream it. Extraction is one request
+            // (~1-3s) and playback starts immediately. The URL is probed first so a rejected
+            // URL falls through to the download path instead of surfacing a player error.
+            // Background prefetches only try the two primary clients and never download a
+            // full track: full downloads are reserved for the song the user is actually
+            // waiting on, otherwise queue warm-up saturates CPU/bandwidth during playback.
             var streamUrl = withContext(dispatcher) {
-                YoutubeDlUtil.getVideoInfo(getApplication(), song.streamUrl ?: "https://www.youtube.com/watch?v=${song.id}")?.url
+                YoutubeDlUtil.getVideoInfo(
+                    getApplication(),
+                    watchUrl,
+                    if (isPriority) PLAYER_CLIENTS_COUNT else 2
+                )?.url
+            }
+            if (streamUrl != null && verifyUrl(streamUrl)) {
+                streamUrlCacheDao.insertCachedUrl(
+                    StreamUrlCacheEntity(song.id, streamUrl, System.currentTimeMillis())
+                )
+                Log.d("TIMING", "resolveStreamUrl END (stream url): ${System.currentTimeMillis() - t0}ms")
+                return@withContext streamUrl
+            }
+            if (!isPriority) {
+                Log.d("TIMING", "resolveStreamUrl background deferred for ${song.id}: ${System.currentTimeMillis() - t0}ms")
+                return@withContext null
             }
 
-            // Fallback: If direct video ID extraction failed, search YouTube for an alternate audio stream of the same song!
-            if (streamUrl == null && song.title.isNotBlank() && song.artist.isNotBlank()) {
-                Log.w("MusicViewModel", "Direct video extraction failed for ${song.id} (${song.title}), searching alternate stream...")
-                val searchQuery = "${song.artist} ${song.title} audio"
-                val searchResults = YoutubeDlUtil.search(getApplication(), searchQuery)
-                val alternateSong = searchResults.firstOrNull { it.id != song.id }
+            // Reliable path: download the audio into the app cache and play the local file.
+            // Extraction and the byte transfer happen in one yt-dlp session, so the
+            // googlevideo URL is used from the same egress IP it was minted on. This is the
+            // fallback for carriers with rotating CGNAT public IPs, where streaming a
+            // standalone URL returns HTTP 403.
+            val localFile = withContext(dispatcher) {
+                YoutubeDlUtil.downloadStream(getApplication(), watchUrl, song.id)
+            }
+            if (localFile != null) {
+                streamUrlCacheDao.insertCachedUrl(
+                    StreamUrlCacheEntity(song.id, localFile, System.currentTimeMillis())
+                )
+                Log.d("TIMING", "resolveStreamUrl END (cache file): ${System.currentTimeMillis() - t0}ms")
+                return@withContext localFile
+            }
+
+            // Last resort: search for an alternate upload of the same song.
+            if (song.title.isNotBlank() && song.artist.isNotBlank()) {
+                Log.w("MusicViewModel", "Direct extraction failed for ${song.id}, searching alternate...")
+                val alternates = searchRepository.quickSearch("${song.artist} ${song.title} audio", limit = 5)
+                val alternateSong = alternates.firstOrNull { it.id != song.id }
                 if (alternateSong != null) {
+                    val altUrl = "https://www.youtube.com/watch?v=${alternateSong.id}"
                     streamUrl = withContext(dispatcher) {
-                        YoutubeDlUtil.getVideoInfo(getApplication(), "https://www.youtube.com/watch?v=${alternateSong.id}")?.url
+                        YoutubeDlUtil.getVideoInfo(getApplication(), altUrl)?.url
+                    }
+                    if (streamUrl != null && !verifyUrl(streamUrl)) {
+                        streamUrl = null
+                    }
+                    if (streamUrl == null) {
+                        val altFile = withContext(dispatcher) {
+                            YoutubeDlUtil.downloadStream(getApplication(), altUrl, song.id)
+                        }
+                        if (altFile != null) {
+                            streamUrlCacheDao.insertCachedUrl(
+                                StreamUrlCacheEntity(song.id, altFile, System.currentTimeMillis())
+                            )
+                            Log.d("TIMING", "resolveStreamUrl END (alt cache file): ${System.currentTimeMillis() - t0}ms")
+                            return@withContext altFile
+                        }
                     }
                 }
             }
 
             Log.d("TIMING", "resolveStreamUrl END: ${System.currentTimeMillis() - t0}ms")
-            
+
             if (streamUrl != null) {
-                // Save to DB cache
                 streamUrlCacheDao.insertCachedUrl(
-                    StreamUrlCacheEntity(
-                        videoId = song.id,
-                        url = streamUrl,
-                        timestamp = System.currentTimeMillis()
-                    )
+                    StreamUrlCacheEntity(song.id, streamUrl, System.currentTimeMillis())
                 )
                 return@withContext streamUrl
             }
@@ -1214,8 +1400,24 @@ class MusicViewModel @Inject constructor(
                 Log.e("MusicViewModel", "YT-DLP resolution failed for ${song.id}", e)
             }
         }
-        
+
         null
+    }
+
+    /**
+     * googlevideo URLs carry their own expiry (`expire=`). Keep a cached direct URL until
+     * shortly before it expires (~6h) instead of forcing a fresh yt-dlp extraction every
+     * few minutes; non-googlevideo URLs get an hour.
+     */
+    private fun streamUrlTtlMs(url: String): Long {
+        val expire = Regex("[?&]expire=(\\d+)").find(url)?.groupValues?.getOrNull(1)?.toLongOrNull()
+            ?: Regex("/expire/(\\d+)/").find(url)?.groupValues?.getOrNull(1)?.toLongOrNull()
+        return if (expire != null) {
+            val remaining = expire * 1000L - System.currentTimeMillis() - 5 * 60 * 1000L
+            remaining.coerceIn(5 * 60 * 1000L, 6 * 60 * 60 * 1000L)
+        } else {
+            60 * 60 * 1000L
+        }
     }
 
     private suspend fun verifyUrl(url: String?): Boolean = withContext(Dispatchers.IO) {
@@ -1226,7 +1428,17 @@ class MusicViewModel @Inject constructor(
                 .header("Range", "bytes=0-1")
                 .header("User-Agent", "Mozilla/5.0")
                 .build()
-            verificationClient.newCall(request).execute().use { it.isSuccessful }
+            verificationClient.newCall(request).execute().use { response ->
+                when {
+                    response.isSuccessful -> true
+                    // Definitive rejections (IP mismatch / gone): force the local fallback.
+                    response.code == 403 || response.code == 404 ||
+                        response.code == 410 || response.code == 451 -> false
+                    // Transient server/rate-limit errors: let the player try streaming
+                    // instead of blocking playback on a full-track download.
+                    else -> true
+                }
+            }
         } catch (e: Exception) {
             if (e is java.net.UnknownHostException || e is java.net.SocketTimeoutException || e is java.net.ConnectException) {
                 return@withContext true // Assume valid if no internet, let Media3 handle retry or auto-skip

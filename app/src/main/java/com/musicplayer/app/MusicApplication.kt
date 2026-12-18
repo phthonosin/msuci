@@ -8,7 +8,6 @@ import androidx.media3.datasource.cache.Cache
 import androidx.media3.exoplayer.offline.DownloadManager
 import androidx.work.Configuration
 import com.musicplayer.app.util.YoutubeDlUtil
-import com.musicplayer.app.util.FFmpegUtil
 import coil.ImageLoader
 import coil.ImageLoaderFactory
 import coil.disk.DiskCache
@@ -36,7 +35,9 @@ class MusicApplication : Application(), Configuration.Provider, ImageLoaderFacto
     @Inject
     lateinit var databaseProvider: DatabaseProvider
 
-    private lateinit var downloadManager: DownloadManager
+    private val downloadManagerLock = Any()
+    @Volatile
+    private var downloadManager: DownloadManager? = null
     private val appScope = CoroutineScope(Dispatchers.IO)
 
     override fun getWorkManagerConfiguration(): Configuration =
@@ -55,23 +56,25 @@ class MusicApplication : Application(), Configuration.Provider, ImageLoaderFacto
             }
         }
 
-        // Initialize and Warm Up Extractors
-        try {
-            YoutubeDlUtil.init(this)
-            FFmpegUtil.init(this)
-        } catch (e: Throwable) {
-            e.printStackTrace()
-        }
-        
-        // Update YoutubeDL in the background
+        // Initialize the extractor off the main thread so cold start stays responsive.
+        // Extract/download callers still run their own synchronous init guard if they
+        // beat this task to the punch.
         appScope.launch {
-            YoutubeDlUtil.updateYoutubeDL(this@MusicApplication)
+            try {
+                YoutubeDlUtil.init(this@MusicApplication)
+            } catch (e: Throwable) {
+                e.printStackTrace()
+            }
         }
 
-        try {
-            initializeDownloadManager()
-        } catch (e: Throwable) {
-            e.printStackTrace()
+        // Warm the download manager off the main thread; getDownloadManager() is
+        // synchronized so a fast-starting DownloadService can't construct a second one.
+        appScope.launch {
+            try {
+                getDownloadManager()
+            } catch (e: Throwable) {
+                e.printStackTrace()
+            }
         }
     }
 
@@ -92,16 +95,21 @@ class MusicApplication : Application(), Configuration.Provider, ImageLoaderFacto
             .build()
     }
 
-    private fun initializeDownloadManager() {
-        // Use the singleton cache and database provider provided by Hilt to avoid "Another SimpleCache instance" crash
-        downloadManager = DownloadManager(
-            this,
-            databaseProvider,
-            cache,
-            dataSourceFactory,
-            Executors.newFixedThreadPool(3)
-        )
+    fun getDownloadManager(): DownloadManager {
+        downloadManager?.let { return it }
+        synchronized(downloadManagerLock) {
+            downloadManager?.let { return it }
+            // Use the singleton cache and database provider provided by Hilt to avoid
+            // "Another SimpleCache instance" crash.
+            val manager = DownloadManager(
+                this,
+                databaseProvider,
+                cache,
+                dataSourceFactory,
+                Executors.newFixedThreadPool(3)
+            )
+            downloadManager = manager
+            return manager
+        }
     }
-
-    fun getDownloadManager(): DownloadManager = downloadManager
 }

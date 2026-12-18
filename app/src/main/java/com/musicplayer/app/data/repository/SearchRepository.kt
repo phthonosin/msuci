@@ -34,6 +34,22 @@ class SearchRepository @Inject constructor(
     suspend fun searchSongs(query: String): List<Song> = searchSongsFlow(query).lastOrNull() ?: emptyList()
 
     /**
+     * Fast, metadata-free InnerTube search. No enrichment, no yt-dlp fallback.
+     * Used for recommendation/discovery fan-out where only an id + title is needed and
+     * spawning a yt-dlp process per query would dominate latency.
+     */
+    suspend fun quickSearch(query: String, limit: Int = 8): List<Song> = withContext(Dispatchers.IO) {
+        try {
+            withTimeoutOrNull(3500) {
+                searchInnerTube(query).take(limit)
+            } ?: emptyList()
+        } catch (e: Exception) {
+            Log.w(TAG, "quickSearch failed: ${e.message}")
+            emptyList()
+        }
+    }
+
+    /**
      * Optimized search flow that emits raw results instantly, then enriched ones.
      */
     fun searchSongsFlow(query: String): Flow<List<Song>> = flow {
@@ -47,7 +63,7 @@ class SearchRepository @Inject constructor(
         
         // Step 1: Try Fast InnerTube Search (Songs Filter + General Search)
         val ytMusicResults = try {
-            withTimeoutOrNull(4000) {
+            withTimeoutOrNull(6000) {
                 searchInnerTube(cleanQuery)
             }
         } catch (e: Exception) {
@@ -67,7 +83,7 @@ class SearchRepository @Inject constructor(
 
         // Step 2: Fallback to YoutubeDlUtil (YT-DLP Search)
         try {
-            val rawResults = withTimeoutOrNull(15000) {
+            val rawResults = withTimeoutOrNull(20000) {
                 YoutubeDlUtil.search(null, cleanQuery)
             } ?: emptyList()
 
@@ -121,7 +137,12 @@ class SearchRepository @Inject constructor(
     private fun extractSongsFromSearchResponse(response: YouTubeSearchResponse, outSongs: MutableList<Song>) {
         response.contents?.tabbedSearchResults?.tabs?.firstOrNull()
             ?.tabRenderer?.content?.sectionList?.contents?.forEach { section ->
+                // "Songs" filter results come back as a musicShelfRenderer...
                 section.musicShelf?.contents?.forEach { item ->
+                    extractSongFromRenderer(item.musicResponsiveListItemRenderer)?.let { outSongs.add(it) }
+                }
+                // ...while a general/unfiltered search returns itemSectionRenderer entries.
+                section.itemSectionRenderer?.contents?.forEach { item ->
                     extractSongFromRenderer(item.musicResponsiveListItemRenderer)?.let { outSongs.add(it) }
                 }
             }
@@ -175,17 +196,69 @@ class SearchRepository @Inject constructor(
 
     suspend fun getRecommendations(videoId: String): List<Song> = withContext(Dispatchers.IO) {
         try {
-            val response = youtubeMusicApi.getNext(YouTubeNextRequestBody(videoId = videoId))
+            // The watch-next queue alone only returns the seed plus one item. Asking for the
+            // track's auto-mix radio (RDAMVM<videoId>) returns the full ~50 track mix, which
+            // is what discovery needs.
+            val response = youtubeMusicApi.getNext(
+                YouTubeNextRequestBody(videoId = videoId, playlistId = "RDAMVM$videoId")
+            )
             val songs = mutableListOf<Song>()
 
-            response.contents?.singleColumnMusicWatchNextResults?.results?.results?.contents?.forEach { content ->
-                extractSongFromRenderer(content.musicResponsiveListItemRenderer)?.let { songs.add(it) }
+            val tabs = response.contents?.singleColumnMusicWatchNextResults?.tabbedRenderer
+                ?.watchNextTabbedResults?.tabs.orEmpty()
+
+            // The YouTube Music "up next" queue lives inside the musicQueueRenderer tab.
+            tabs.forEach { tab ->
+                tab.tabRenderer?.content?.musicQueueRenderer?.content?.playlistPanelRenderer
+                    ?.contents?.forEach { item ->
+                        val renderer = item.playlistPanelVideoRenderer ?: return@forEach
+                        val id = renderer.videoId ?: return@forEach
+                        if (songs.any { it.id == id }) return@forEach
+
+                        val title = renderer.title?.runs?.joinToString("") { it.text ?: "" } ?: "Unknown"
+                        val bylineRuns = renderer.longBylineText?.runs ?: emptyList()
+                        val artist = bylineRuns.firstOrNull()?.text?.trim() ?: "Unknown Artist"
+
+                        val thumbnails = renderer.thumbnail?.musicThumbnailRenderer?.thumbnail?.thumbnails
+                        val rawThumb = thumbnails?.maxByOrNull { (it.width ?: 0) * (it.height ?: 0) }?.url
+                        val thumbnailUrl = when {
+                            rawThumb == null -> "https://i.ytimg.com/vi/$id/hqdefault.jpg"
+                            rawThumb.contains("googleusercontent.com") ->
+                                rawThumb.replace(Regex("=w\\d+-h\\d+.*"), "=w1200-h1200-l90-rj")
+                            rawThumb.contains("ytimg.com") -> "https://i.ytimg.com/vi/$id/maxresdefault.jpg"
+                            else -> rawThumb
+                        }
+
+                        songs.add(
+                            Song(
+                                id = id,
+                                title = title.trim(),
+                                artist = artist,
+                                album = "YouTube",
+                                duration = parseClockDuration(renderer.lengthText?.runs?.joinToString("") { it.text ?: "" }),
+                                thumbnailUrl = thumbnailUrl,
+                                streamUrl = "https://www.youtube.com/watch?v=$id"
+                            )
+                        )
+                    }
             }
 
             songs
         } catch (e: Exception) {
             Log.e(TAG, "Failed to get recommendations", e)
             emptyList()
+        }
+    }
+
+    /** Parses "3:34" / "1:02:03" style durations into milliseconds. */
+    private fun parseClockDuration(text: String?): Long {
+        if (text.isNullOrBlank()) return 0L
+        val parts = text.trim().split(":").mapNotNull { it.trim().toLongOrNull() }
+        return when (parts.size) {
+            3 -> (parts[0] * 3600 + parts[1] * 60 + parts[2]) * 1000
+            2 -> (parts[0] * 60 + parts[1]) * 1000
+            1 -> parts[0] * 1000
+            else -> 0L
         }
     }
 

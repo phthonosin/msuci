@@ -29,7 +29,7 @@ import okhttp3.Dns
 import okhttp3.OkHttpClient
 import java.io.File
 import java.net.InetAddress
-import java.net.Inet6Address
+import java.net.Inet4Address
 import java.util.concurrent.TimeUnit
 import javax.inject.Singleton
 
@@ -38,12 +38,14 @@ import javax.inject.Singleton
 @InstallIn(SingletonComponent::class)
 object AppModule {
     
-    // Custom DNS to prioritize IPv4 and avoid the 20-second IPv6 fallback delay
+    // Custom DNS: force IPv4 to match yt-dlp's `-4` extraction. If extraction binds the
+// googlevideo URL to an IPv4 address but playback egresses over IPv6, YouTube returns 403.
     private val fastDns = object : Dns {
         override fun lookup(hostname: String): List<InetAddress> {
             return try {
                 val addresses = Dns.SYSTEM.lookup(hostname)
-                addresses.sortedBy { it is Inet6Address }
+                val v4 = addresses.filterIsInstance<Inet4Address>()
+                if (v4.isNotEmpty()) v4 else addresses
             } catch (e: Exception) {
                 emptyList()
             }
@@ -64,8 +66,8 @@ object AppModule {
         val playbackClient = okHttpClient.newBuilder()
             .connectionPool(ConnectionPool(100, 5, TimeUnit.MINUTES)) 
             .dns(fastDns)
-            .connectTimeout(5, TimeUnit.SECONDS) 
-            .readTimeout(10, TimeUnit.SECONDS)
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
             .build()
 
@@ -73,9 +75,7 @@ object AppModule {
             .setUserAgent("com.google.android.youtube/19.05.36 (Linux; U; Android 11; en_US)")
             .setDefaultRequestProperties(mapOf(
                 "Referer" to "https://www.youtube.com/",
-                "Origin" to "https://www.youtube.com",
-                "X-YouTube-Client-Name" to "3",
-                "X-YouTube-Client-Version" to "19.05.36"
+                "Origin" to "https://www.youtube.com"
             ))
     }
 

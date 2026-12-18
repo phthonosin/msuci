@@ -351,9 +351,6 @@ class MusicPlayer @Inject constructor(
     }
 
     private fun playSongInternal(song: Song, url: String) {
-        // SECTIONED LOADING: Start parallel prefetching of 4 sections
-        primeCacheInSections(url)
-
         mediaController?.let { controller ->
             val mediaItem = createMediaItem(song, url)
             
@@ -564,8 +561,26 @@ class MusicPlayer @Inject constructor(
         if (progressJob?.isActive == true) return
         progressJob = scope.launch {
             while (isActive) {
-                updateStateFromController()
+                updateProgressFromController()
                 delay(100)
+            }
+        }
+    }
+
+    /**
+     * Lightweight tick used while playing: only updates position/duration.
+     * Rebuilding the whole timeline/queue here every 100ms caused massive
+     * allocations and recomposition on mid-range devices.
+     */
+    private fun updateProgressFromController() {
+        val controller = mediaController ?: return
+        val position = controller.currentPosition
+        val duration = controller.duration.coerceAtLeast(0L)
+        _playerState.update { state ->
+            if (state.progress == position && state.duration == duration) {
+                state
+            } else {
+                state.copy(progress = position, duration = duration)
             }
         }
     }

@@ -6,6 +6,7 @@ import com.musicplayer.app.data.local.database.entity.PlaylistSongCrossRef
 import com.musicplayer.app.data.local.database.entity.toDomain
 import com.musicplayer.app.data.model.Playlist
 import com.musicplayer.app.data.model.Song
+import com.musicplayer.app.worker.DownloadScheduler
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import javax.inject.Inject
@@ -13,7 +14,8 @@ import javax.inject.Singleton
 
 @Singleton
 class PlaylistRepository @Inject constructor(
-    private val playlistDao: PlaylistDao
+    private val playlistDao: PlaylistDao,
+    private val downloadScheduler: DownloadScheduler
 ) {
     fun getAllPlaylists(): Flow<List<Playlist>> = playlistDao.getAllPlaylistsWithCount().map { entities ->
         entities.map { it.playlist.toDomain(it.songCount) }
@@ -49,6 +51,14 @@ class PlaylistRepository @Inject constructor(
 
     suspend fun addSongToPlaylist(songId: String, playlistId: String) {
         playlistDao.insertSongToPlaylist(PlaylistSongCrossRef(playlistId, songId, System.currentTimeMillis()))
+        if (playlistId == FAVORITES_PLAYLIST_ID) {
+            // Every add to Favorite Songs (single toggle or mass add) auto-downloads.
+            downloadScheduler.enqueueById(songId)
+        }
+    }
+
+    companion object {
+        const val FAVORITES_PLAYLIST_ID = "favorites_playlist"
     }
 
     suspend fun removeSongFromPlaylist(songId: String, playlistId: String) {

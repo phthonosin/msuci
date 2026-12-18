@@ -47,9 +47,18 @@ class HomeViewModel @Inject constructor(
         // Observe recent songs and update artist data with images
         viewModelScope.launch {
             recentSongs.collect { songs ->
-                val artistNames = songs.map { extractArtist(it.title, it.artist) }
-                    .filter { it.isNotBlank() }
-                    .distinct()
+                // "Top Artists": count how often each artist appears in recent plays,
+                // rank by play count then recency, and split multi-artist credits so
+                // singers/composers listed together each get their own card.
+                val counts = LinkedHashMap<String, Int>()
+                songs.forEach { song ->
+                    extractArtists(song.title, song.artist).forEach { name ->
+                        counts[name] = (counts[name] ?: 0) + 1
+                    }
+                }
+                val artistNames = counts.entries
+                    .sortedByDescending { it.value }
+                    .map { it.key }
                     .take(10)
                 
                 // Merge current image data with new artist list
@@ -145,12 +154,21 @@ class HomeViewModel @Inject constructor(
                 }
             } catch (e: Exception) {
                 Log.e("HomeViewModel", "Error fetching artist image", e)
+            } finally {
+                fetchingArtists.remove(name)
             }
         }
     }
 
     fun addRecentSong(song: Song) {
         songRepository.addRecentPlayedSong(song)
+    }
+
+    private fun extractArtists(title: String, originalArtist: String): List<String> {
+        val primary = extractArtist(title, originalArtist)
+        return primary.split(",")
+            .map { it.trim() }
+            .filter { it.isNotBlank() && !it.equals("Unknown Artist", ignoreCase = true) }
     }
 
     private fun extractArtist(title: String, originalArtist: String): String {

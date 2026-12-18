@@ -11,6 +11,8 @@ import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -21,19 +23,19 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.musicplayer.app.data.model.Song
+import com.musicplayer.app.ui.viewmodel.MusicViewModel
 
 @Composable
 fun MiniPlayer(
     song: Song,
     albumCoverUrl: Any?,
     isPlaying: Boolean,
-    progress: Long,
-    duration: Long,
     onPlayPauseClick: () -> Unit,
     onNextClick: () -> Unit,
     onPreviousClick: () -> Unit,
     onClick: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    progressBar: @Composable () -> Unit = {}
 ) {
     val dustyRose = Color(0xFFC9A9A6)
     
@@ -48,17 +50,9 @@ fun MiniPlayer(
         tonalElevation = 8.dp
     ) {
         Column {
-            // Linear Progress Bar at the very top
-            if (duration > 0) {
-                LinearProgressIndicator(
-                    progress = { progress.toFloat() / duration.toFloat() },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(2.dp),
-                    color = dustyRose,
-                    trackColor = Color.White.copy(alpha = 0.1f)
-                )
-            }
+            // Progress bar is supplied as a slot so only the 2dp bar recomposes on
+            // playback ticks instead of the entire mini player.
+            progressBar()
 
             Row(
                 modifier = Modifier
@@ -136,5 +130,22 @@ fun MiniPlayer(
                 }
             }
         }
+    }
+}
+
+
+@Composable
+fun MiniPlayerProgress(musicViewModel: MusicViewModel) {
+    val playerState by musicViewModel.playerState.collectAsState()
+    val duration = playerState.duration
+    if (duration > 0) {
+        LinearProgressIndicator(
+            progress = { playerState.progress.toFloat() / duration.toFloat() },
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(2.dp),
+            color = Color(0xFFC9A9A6),
+            trackColor = Color.White.copy(alpha = 0.1f)
+        )
     }
 }

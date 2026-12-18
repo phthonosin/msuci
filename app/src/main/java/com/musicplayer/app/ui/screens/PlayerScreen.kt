@@ -67,6 +67,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -90,7 +91,7 @@ fun PlayerScreen(
     musicViewModel: MusicViewModel = LocalMusicViewModel.current,
     appViewModel: AppViewModel = hiltViewModel()
 ) {
-    val playerState by musicViewModel.playerState.collectAsState()
+    val playerUiState by musicViewModel.playerUiState.collectAsState()
     val isFavorite by musicViewModel.isFavorite.collectAsState()
     val playlists by musicViewModel.allPlaylists.collectAsState()
     val isGlassMode by appViewModel.isGlassMode.collectAsState()
@@ -99,8 +100,6 @@ fun PlayerScreen(
     val syncedLyrics by musicViewModel.syncedLyrics.collectAsState()
     val currentLyricIndex by musicViewModel.currentLyricIndex.collectAsState()
     val albumCoverUrl by musicViewModel.albumCoverUrl.collectAsState()
-    val downloadProgress by musicViewModel.downloadProgress.collectAsState()
-    val downloadedSongIds by musicViewModel.downloadedSongIds.collectAsState()
 
     var showLyricsSheet by remember { mutableStateOf(false) }
     var showQueueSheet by remember { mutableStateOf(false) }
@@ -116,9 +115,6 @@ fun PlayerScreen(
     // State to toggle between Album Art and Video Thumbnail
     var showVideoThumbnail by remember { mutableStateOf(false) }
 
-    // Smooth dragging state
-    var sliderDraggingValue by remember { mutableStateOf<Float?>(null) }
-
     // Colors
     val dustyRose = Color(0xFFC9A9A6)
     val textShadow = remember {
@@ -132,8 +128,8 @@ fun PlayerScreen(
     val snackbarHostState = remember { SnackbarHostState() }
     val context = LocalContext.current
 
-    val bestThumbnailUrl = remember(playerState.currentSong, albumCoverUrl) {
-        val song = playerState.currentSong
+    val bestThumbnailUrl = remember(playerUiState.currentSong, albumCoverUrl) {
+        val song = playerUiState.currentSong
         if (albumCoverUrl != null) {
             albumCoverUrl
         } else if (song != null && song.id.length == 11) {
@@ -174,8 +170,8 @@ fun PlayerScreen(
                 model = ImageRequest.Builder(context)
                     .data(currentDisplayCover ?: "")
                     .listener(onError = { _, _ ->
-                        if (currentDisplayCover != playerState.currentSong?.thumbnailUrl) {
-                            currentDisplayCover = playerState.currentSong?.thumbnailUrl
+                        if (currentDisplayCover != playerUiState.currentSong?.thumbnailUrl) {
+                            currentDisplayCover = playerUiState.currentSong?.thumbnailUrl
                         }
                     })
                     .build(),
@@ -226,13 +222,13 @@ fun PlayerScreen(
                 ) { isVideo ->
                     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         AlbumCover(
-                            thumbnailUrl = if (isVideo) playerState.currentSong?.thumbnailUrl else currentDisplayCover,
-                            fallbackUrl = playerState.currentSong?.thumbnailUrl,
-                            alpha = if (playerState.isLoading) 0.6f else 1f,
+                            thumbnailUrl = if (isVideo) playerUiState.currentSong?.thumbnailUrl else currentDisplayCover,
+                            fallbackUrl = playerUiState.currentSong?.thumbnailUrl,
+                            alpha = if (playerUiState.isLoading) 0.6f else 1f,
                             modifier = Modifier.fillMaxSize()
                         )
 
-                        if (playerState.isLoading) {
+                        if (playerUiState.isLoading) {
                             MusicWaveLoading(modifier = Modifier.width(120.dp).height(60.dp))
                         }
                     }
@@ -242,7 +238,7 @@ fun PlayerScreen(
             Spacer(modifier = Modifier.height(24.dp))
 
             Text(
-                text = playerState.currentSong?.title ?: "Unknown Title",
+                text = playerUiState.currentSong?.title ?: "Unknown Title",
                 style = MaterialTheme.typography.headlineSmall,
                 color = Color.White,
                 textAlign = TextAlign.Center,
@@ -251,7 +247,7 @@ fun PlayerScreen(
                 modifier = Modifier.padding(horizontal = 24.dp)
             )
             Text(
-                text = playerState.currentSong?.artist ?: "Unknown Artist",
+                text = playerUiState.currentSong?.artist ?: "Unknown Artist",
                 style = MaterialTheme.typography.titleMedium,
                 color = Color.White.copy(alpha = 0.7f),
                 textAlign = TextAlign.Center,
@@ -273,7 +269,7 @@ fun PlayerScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     IconButton(
-                        onClick = { playerState.currentSong?.let { musicViewModel.toggleFavorite(it) } },
+                        onClick = { playerUiState.currentSong?.let { musicViewModel.toggleFavorite(it) } },
                         modifier = Modifier.size(40.dp)
                     ) {
                         Icon(
@@ -284,102 +280,31 @@ fun PlayerScreen(
                         )
                     }
                     
-                    val currentSong = playerState.currentSong
-                    val progress = currentSong?.let { downloadProgress[it.id] }
-                    val isDownloaded = currentSong?.let { downloadedSongIds.contains(it.id) } ?: false
-                    
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        if (isDownloaded && progress == null) {
-                            IconButton(
-                                onClick = { currentSong?.let { musicViewModel.deleteDownload(it) } },
-                                modifier = Modifier.size(40.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Delete,
-                                    contentDescription = "Delete Download",
-                                    tint = Color.White.copy(alpha = 0.5f),
-                                    modifier = Modifier.size(22.dp)
-                                )
-                            }
-                        }
-
-                        IconButton(
-                            onClick = { currentSong?.let { musicViewModel.downloadSong(it) } },
-                            enabled = !isDownloaded && progress == null,
-                            modifier = Modifier.size(40.dp)
-                        ) {
-                            if (progress != null) {
-                                CircularProgressIndicator(
-                                    progress = { if (progress > 0f) progress else 0.1f },
-                                    modifier = Modifier.size(20.dp),
-                                    color = Color.White,
-                                    strokeWidth = 2.dp,
-                                )
-                            } else {
-                                Icon(
-                                    imageVector = if (isDownloaded) Icons.Rounded.DownloadDone else Icons.Rounded.Download,
-                                    contentDescription = "Download",
-                                    tint = Color.White.copy(alpha = if (isDownloaded) 1f else 0.7f),
-                                    modifier = Modifier.size(24.dp)
-                                )
-                            }
-                        }
-                    }
+                    PlayerDownloadControl(
+                        musicViewModel = musicViewModel,
+                        currentSong = playerUiState.currentSong
+                    )
                 }
 
                 Spacer(modifier = Modifier.height(24.dp))
 
-                Slider(
-                    value = sliderDraggingValue ?: playerState.progress.toFloat(),
-                    onValueChange = { sliderDraggingValue = it },
-                    onValueChangeFinished = {
-                        sliderDraggingValue?.let { 
-                            musicViewModel.seekTo(it.toLong())
-                            sliderDraggingValue = null
-                        }
-                    },
-                    valueRange = 0f..playerState.duration.toFloat().coerceAtLeast(1f),
-                    colors = SliderDefaults.colors(
-                        thumbColor = Color.White,
-                        activeTrackColor = Color.White,
-                        inactiveTrackColor = Color.White.copy(alpha = 0.2f)
-                    ),
-                    thumb = {
-                        Box(
-                            modifier = Modifier.size(24.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(9.dp)
-                                    .background(Color.White, CircleShape)
-                            )
-                        }
-                    }
-                )
-                
-                Row(
+                PlayerProgressSection(
+                    musicViewModel = musicViewModel,
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text(
-                        formatTime((sliderDraggingValue ?: playerState.progress.toFloat()).toLong()), 
-                        color = Color.White.copy(alpha = 0.6f), 
-                        style = MaterialTheme.typography.labelSmall
-                    )
-                    Text(formatTime(playerState.duration), color = Color.White.copy(alpha = 0.6f), style = MaterialTheme.typography.labelSmall)
-                }
+                    showTimes = true,
+                    thumbSize = 9.dp
+                )
 
                 Spacer(modifier = Modifier.height(8.dp))
 
                 PlayerControls(
-                    isPlaying = playerState.isPlaying,
-                    repeatMode = playerState.repeatMode,
+                    isPlaying = playerUiState.isPlaying,
+                    repeatMode = playerUiState.repeatMode,
                     onPlayPauseClick = { musicViewModel.togglePlayPause() },
                     onSkipNextClick = { musicViewModel.skipNext() },
                     onSkipPreviousClick = { musicViewModel.skipPrevious() },
                     onRepeatModeClick = {
-                        val nextMode = (playerState.repeatMode + 1) % 3
+                        val nextMode = (playerUiState.repeatMode + 1) % 3
                         musicViewModel.setRepeatMode(nextMode)
                     },
                     onAddPlaylistClick = { showPlaylistDialog = true },
@@ -456,20 +381,19 @@ fun PlayerScreen(
                 // Background Layer (Blurred Album Art)
                 AsyncImage(
                     model = ImageRequest.Builder(context)
-                        .data(currentDisplayCover ?: playerState.currentSong?.thumbnailUrl ?: "")
+                        .data(currentDisplayCover ?: playerUiState.currentSong?.thumbnailUrl ?: "")
                         .listener(onError = { _, _ ->
-                            if (currentDisplayCover != playerState.currentSong?.thumbnailUrl) {
-                                currentDisplayCover = playerState.currentSong?.thumbnailUrl
+                            if (currentDisplayCover != playerUiState.currentSong?.thumbnailUrl) {
+                                currentDisplayCover = playerUiState.currentSong?.thumbnailUrl
                             }
                         })
                         .build(),
                     contentDescription = null,
                     modifier = Modifier
                         .fillMaxSize()
-                        .scale(1.15f)
-                        .blur(50.dp),
+                        .scale(1.15f),
                     contentScale = ContentScale.Crop,
-                    alpha = 0.65f
+                    alpha = 0.35f
                 )
                 Box(modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.55f)))
 
@@ -506,7 +430,7 @@ fun PlayerScreen(
                     verticalAlignment = Alignment.Top
                 ) {
                     Text(
-                        text = playerState.currentSong?.title ?: "Unknown Title",
+                        text = playerUiState.currentSong?.title ?: "Unknown Title",
                         style = MaterialTheme.typography.headlineLarge.copy(
                             fontWeight = FontWeight.Black,
                             letterSpacing = (-1).sp,
@@ -551,7 +475,7 @@ fun PlayerScreen(
                     Box(modifier = Modifier.size(3.dp).clip(CircleShape).background(Color.White.copy(alpha = 0.3f)))
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
-                        text = playerState.currentSong?.artist ?: "Unknown Artist",
+                        text = playerUiState.currentSong?.artist ?: "Unknown Artist",
                         style = MaterialTheme.typography.bodyLarge,
                         color = Color.White.copy(alpha = 0.5f),
                         fontWeight = FontWeight.Medium
@@ -593,7 +517,7 @@ fun PlayerScreen(
                             Spacer(modifier = Modifier.height(16.dp))
                             OutlinedButton(
                                 onClick = {
-                                    playerState.currentSong?.let { song ->
+                                    playerUiState.currentSong?.let { song ->
                                         musicViewModel.refetchLyrics(song)
                                     }
                                 },
@@ -710,33 +634,11 @@ fun PlayerScreen(
                             .fillMaxWidth()
                             .padding(bottom = 32.dp, top = 8.dp)
                     ) {
-                        Slider(
-                            value = sliderDraggingValue ?: playerState.progress.toFloat(),
-                            onValueChange = { sliderDraggingValue = it },
-                            onValueChangeFinished = {
-                                sliderDraggingValue?.let {
-                                    musicViewModel.seekTo(it.toLong())
-                                    sliderDraggingValue = null
-                                }
-                            },
-                            valueRange = 0f..playerState.duration.toFloat().coerceAtLeast(1f),
-                            colors = SliderDefaults.colors(
-                                thumbColor = Color.White,
-                                activeTrackColor = Color.White,
-                                inactiveTrackColor = Color.White.copy(alpha = 0.2f)
-                            ),
-                            thumb = {
-                                Box(
-                                    modifier = Modifier.size(24.dp),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(8.dp)
-                                            .background(Color.White, CircleShape)
-                                    )
-                                }
-                            }
+                        PlayerProgressSection(
+                            musicViewModel = musicViewModel,
+                            modifier = Modifier.fillMaxWidth(),
+                            showTimes = false,
+                            thumbSize = 8.dp
                         )
 
                         Row(
@@ -758,7 +660,7 @@ fun PlayerScreen(
 
                             Spacer(modifier = Modifier.width(8.dp))
 
-                            val playPauseScale by animateFloatAsState(if (playerState.isPlaying) 1.05f else 1f, label = "playPauseScaleSheet")
+                            val playPauseScale by animateFloatAsState(if (playerUiState.isPlaying) 1.05f else 1f, label = "playPauseScaleSheet")
                             IconButton(
                                 onClick = { musicViewModel.togglePlayPause() },
                                 modifier = Modifier
@@ -766,8 +668,8 @@ fun PlayerScreen(
                                     .scale(playPauseScale)
                             ) {
                                 Icon(
-                                    imageVector = if (playerState.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                                    contentDescription = if (playerState.isPlaying) "Pause" else "Play",
+                                    imageVector = if (playerUiState.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                    contentDescription = if (playerUiState.isPlaying) "Pause" else "Play",
                                     tint = Color.White,
                                     modifier = Modifier.size(48.dp)
                                 )
@@ -795,7 +697,7 @@ fun PlayerScreen(
 
         if (showInfoDialog) {
             val descriptionText = extractedDescription.ifBlank {
-                "Track by ${playerState.currentSong?.artist}\nAlbum: ${playerState.currentSong?.album ?: "Unknown"}\n\nLyrics provided by Genius."
+                "Track by ${playerUiState.currentSong?.artist}\nAlbum: ${playerUiState.currentSong?.album ?: "Unknown"}\n\nLyrics provided by Genius."
             }
             
             AlertDialog(
@@ -840,20 +742,19 @@ fun PlayerScreen(
                 // Background Layer (Blurred Album Art)
                 AsyncImage(
                     model = ImageRequest.Builder(context)
-                        .data(currentDisplayCover ?: playerState.currentSong?.thumbnailUrl ?: "")
+                        .data(currentDisplayCover ?: playerUiState.currentSong?.thumbnailUrl ?: "")
                         .listener(onError = { _, _ ->
-                            if (currentDisplayCover != playerState.currentSong?.thumbnailUrl) {
-                                currentDisplayCover = playerState.currentSong?.thumbnailUrl
+                            if (currentDisplayCover != playerUiState.currentSong?.thumbnailUrl) {
+                                currentDisplayCover = playerUiState.currentSong?.thumbnailUrl
                             }
                         })
                         .build(),
                     contentDescription = null,
                     modifier = Modifier
                         .fillMaxSize()
-                        .scale(1.15f)
-                        .blur(50.dp),
+                        .scale(1.15f),
                     contentScale = ContentScale.Crop,
-                    alpha = 0.65f
+                    alpha = 0.35f
                 )
                 Box(modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.55f)))
 
@@ -890,7 +791,7 @@ fun PlayerScreen(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = playerState.currentSong?.title ?: "Nothing Playing",
+                                text = playerUiState.currentSong?.title ?: "Nothing Playing",
                                 style = MaterialTheme.typography.headlineLarge.copy(
                                     fontWeight = FontWeight.Black,
                                     letterSpacing = (-1).sp,
@@ -903,7 +804,7 @@ fun PlayerScreen(
                             )
                             Spacer(modifier = Modifier.height(4.dp))
                             Text(
-                                text = playerState.currentSong?.artist ?: "Unknown Artist",
+                                text = playerUiState.currentSong?.artist ?: "Unknown Artist",
                                 style = MaterialTheme.typography.bodyLarge.copy(
                                     fontWeight = FontWeight.Medium,
                                     shadow = textShadow
@@ -921,7 +822,7 @@ fun PlayerScreen(
                             Icon(
                                 imageVector = Icons.Default.Shuffle,
                                 contentDescription = "Shuffle",
-                                tint = if (playerState.isShuffleEnabled) dustyRose else Color.White,
+                                tint = if (playerUiState.isShuffleEnabled) dustyRose else Color.White,
                                 modifier = Modifier
                                     .size(24.dp)
                                     .shadow(elevation = 8.dp, shape = CircleShape)
@@ -946,7 +847,7 @@ fun PlayerScreen(
                         Box(modifier = Modifier.size(3.dp).clip(CircleShape).background(Color.White.copy(alpha = 0.3f)))
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = "${playerState.queue.size} songs",
+                            text = "${playerUiState.queue.size} songs",
                             style = MaterialTheme.typography.bodyLarge.copy(
                                 fontWeight = FontWeight.Medium,
                                 shadow = textShadow
@@ -961,7 +862,7 @@ fun PlayerScreen(
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                         contentPadding = PaddingValues(bottom = 100.dp)
                     ) {
-                        if (playerState.queue.isEmpty()) {
+                        if (playerUiState.queue.isEmpty()) {
                             item {
                                 Box(
                                     modifier = Modifier.fillMaxWidth().padding(vertical = 40.dp),
@@ -976,7 +877,7 @@ fun PlayerScreen(
                             }
                         }
                         
-                        itemsIndexed(playerState.queue, key = { _, song -> song.id }) { index, song ->
+                        itemsIndexed(playerUiState.queue, key = { _, song -> song.id }) { index, song ->
                             var dragOffset by remember { mutableFloatStateOf(0f) }
                             
                             Row(
@@ -1045,7 +946,7 @@ fun PlayerScreen(
                                                     dragOffset += dragAmount.y
                                                     
                                                     val threshold = with(density) { 60.dp.toPx() }
-                                                    if (dragOffset > threshold && index < playerState.queue.size - 1) {
+                                                    if (dragOffset > threshold && index < playerUiState.queue.size - 1) {
                                                         musicViewModel.moveQueueItem(index, index + 1)
                                                         dragOffset -= threshold
                                                     } else if (dragOffset < -threshold && index > 0) {
@@ -1113,8 +1014,8 @@ fun PlayerScreen(
                             onTap = {
                                 Log.d("OledGestureMode", "Single Tap detected -> Toggle Play/Pause")
                                 musicViewModel.togglePlayPause()
-                                gestureFeedbackText = if (playerState.isPlaying) "Paused" else "Playing"
-                                gestureFeedbackIcon = if (playerState.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow
+                                gestureFeedbackText = if (playerUiState.isPlaying) "Paused" else "Playing"
+                                gestureFeedbackIcon = if (playerUiState.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow
                             },
                             onDoubleTap = {
                                 Log.d("OledGestureMode", "Double Tap on screen detected -> Exiting OLED Touch Gesture Mode")
@@ -1252,7 +1153,7 @@ fun PlayerScreen(
         if (showPlaylistDialog) {
             var showCreateDialog by remember { mutableStateOf(false) }
             var newPlaylistName by remember { mutableStateOf("") }
-            val songToAdd = if (showAddToPlaylistFromMenu) selectedSongForMenu?.second else playerState.currentSong
+            val songToAdd = if (showAddToPlaylistFromMenu) selectedSongForMenu?.second else playerUiState.currentSong
 
             AlertDialog(
                 onDismissRequest = { 
@@ -1380,4 +1281,123 @@ private fun formatTime(millis: Long): String {
     val minutes = totalSeconds / 60
     val seconds = totalSeconds % 60
     return String.format(Locale.getDefault(), "%02d:%02d", minutes, seconds)
+}
+
+
+/**
+ * Collects full playback progress locally. Only this small subtree recomposes on
+ * the 10 Hz progress tick, keeping the player screen body idle.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun PlayerProgressSection(
+    musicViewModel: MusicViewModel,
+    modifier: Modifier = Modifier,
+    showTimes: Boolean = true,
+    thumbSize: Dp = 9.dp
+) {
+    val playerState by musicViewModel.playerState.collectAsState()
+    var sliderDraggingValue by remember { mutableStateOf<Float?>(null) }
+
+    Column(modifier = modifier) {
+        Slider(
+            value = sliderDraggingValue ?: playerState.progress.toFloat(),
+            onValueChange = { sliderDraggingValue = it },
+            onValueChangeFinished = {
+                sliderDraggingValue?.let {
+                    musicViewModel.seekTo(it.toLong())
+                    sliderDraggingValue = null
+                }
+            },
+            valueRange = 0f..playerState.duration.toFloat().coerceAtLeast(1f),
+            colors = SliderDefaults.colors(
+                thumbColor = Color.White,
+                activeTrackColor = Color.White,
+                inactiveTrackColor = Color.White.copy(alpha = 0.2f)
+            ),
+            thumb = {
+                Box(
+                    modifier = Modifier.size(24.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(thumbSize)
+                            .background(Color.White, CircleShape)
+                    )
+                }
+            }
+        )
+        if (showTimes) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    formatTime((sliderDraggingValue ?: playerState.progress.toFloat()).toLong()),
+                    color = Color.White.copy(alpha = 0.6f),
+                    style = MaterialTheme.typography.labelSmall
+                )
+                Text(
+                    formatTime(playerState.duration),
+                    color = Color.White.copy(alpha = 0.6f),
+                    style = MaterialTheme.typography.labelSmall
+                )
+            }
+        }
+    }
+}
+
+
+/**
+ * Isolates download-progress state so bulk playlist downloads don't recompose
+ * the whole player screen.
+ */
+@Composable
+private fun PlayerDownloadControl(
+    musicViewModel: MusicViewModel,
+    currentSong: Song?
+) {
+    val downloadProgress by musicViewModel.downloadProgress.collectAsState()
+    val downloadedSongIds by musicViewModel.downloadedSongIds.collectAsState()
+    val progress = currentSong?.let { downloadProgress[it.id] }
+    val isDownloaded = currentSong?.let { downloadedSongIds.contains(it.id) } ?: false
+
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        if (isDownloaded && progress == null) {
+            IconButton(
+                onClick = { currentSong?.let { musicViewModel.deleteDownload(it) } },
+                modifier = Modifier.size(40.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Delete,
+                    contentDescription = "Delete Download",
+                    tint = Color.White.copy(alpha = 0.5f),
+                    modifier = Modifier.size(22.dp)
+                )
+            }
+        }
+
+        IconButton(
+            onClick = { currentSong?.let { musicViewModel.downloadSong(it) } },
+            enabled = !isDownloaded && progress == null,
+            modifier = Modifier.size(40.dp)
+        ) {
+            if (progress != null) {
+                CircularProgressIndicator(
+                    progress = { if (progress > 0f) progress else 0.1f },
+                    modifier = Modifier.size(20.dp),
+                    color = Color.White,
+                    strokeWidth = 2.dp
+                )
+            } else {
+                Icon(
+                    imageVector = if (isDownloaded) Icons.Rounded.DownloadDone else Icons.Rounded.Download,
+                    contentDescription = "Download",
+                    tint = Color.White.copy(alpha = if (isDownloaded) 1f else 0.7f),
+                    modifier = Modifier.size(24.dp)
+                )
+            }
+        }
+    }
 }

@@ -163,18 +163,19 @@ fun SearchScreen(
                     )
                 }
             } else {
+                // Warm only the first two results. Prefetching every visible row spawned a
+                // yt-dlp process per song, which saturated the extractor and delayed
+                // playback by minutes. Two warms the likely taps without thrashing.
+                LaunchedEffect(searchResults.take(2).joinToString("|") { it.id }) {
+                    searchResults.take(2).forEach { musicViewModel.prefetchStreamUrl(it) }
+                }
                 LazyColumn(
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    items(searchResults) { song ->
+                    items(searchResults, key = { it.id }) { song ->
                         val isSelected = selectedSongs.contains(song)
                         val isDownloaded = downloadedSongIds.contains(song.id)
-                        
-                        // Prefetch when song comes into view to speed up play start
-                        LaunchedEffect(song.id) {
-                            musicViewModel.prefetchStreamUrl(song)
-                        }
-                        
+
                         // Proactively fetch high-res metadata if missing
                         LaunchedEffect(song.id, song.thumbnailUrl) {
                             if (!musicViewModel.isHighRes(song.thumbnailUrl)) {
@@ -280,7 +281,7 @@ fun SearchScreen(
                         )
                     }
                     IconButton(onClick = {
-                        selectedSongs.forEach { musicViewModel.downloadSong(it) }
+                        musicViewModel.downloadSongs(selectedSongs)
                         isSelectionMode = false
                         selectedSongs = emptySet()
                     }) {
@@ -327,7 +328,7 @@ fun SearchScreen(
                                 }
                             )
                         }
-                        items(playlists) { playlist ->
+                        items(playlists, key = { it.id }) { playlist ->
                             ListItem(
                                 headlineContent = { Text(playlist.name) },
                                 leadingContent = { Icon(Icons.AutoMirrored.Filled.PlaylistPlay, contentDescription = null) },

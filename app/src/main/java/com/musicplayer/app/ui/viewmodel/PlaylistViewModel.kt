@@ -5,6 +5,7 @@ import androidx.lifecycle.viewModelScope
 import com.musicplayer.app.data.model.Playlist
 import com.musicplayer.app.data.model.Song
 import com.musicplayer.app.data.repository.PlaylistRepository
+import com.musicplayer.app.data.repository.SongRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -18,7 +19,8 @@ import javax.inject.Inject
 
 @HiltViewModel
 class PlaylistViewModel @Inject constructor(
-    private val playlistRepository: PlaylistRepository
+    private val playlistRepository: PlaylistRepository,
+    private val songRepository: SongRepository
 ) : ViewModel() {
 
     private val _playlists = MutableStateFlow<List<Playlist>>(emptyList())
@@ -85,6 +87,7 @@ class PlaylistViewModel @Inject constructor(
             if (isFav) {
                 playlistRepository.removeSongFromPlaylist(song.id, favoritesId)
             } else {
+                songRepository.insertSong(song)
                 playlistRepository.addSongToPlaylist(song.id, favoritesId)
             }
         }
